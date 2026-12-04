@@ -36,6 +36,7 @@ NoteForge shows your vocal as notes on a piano roll. Each note is a "blob" with 
   | Formant | Change the vocal character |
   | Amp | Change the volume |
   | Split | Split and merge notes |
+  | Slide | Pull the pitch line at any spot to reshape a slide or scoop |
 
 - **Correct Pitch** is a one-click macro that tunes everything. **Quantize Time** snaps notes to the beat grid. **Detect Key** guesses the song's key.
 - **Note picker.** Click piano keys to choose exactly which notes it tunes to, or start from a key/scale preset.
@@ -99,9 +100,19 @@ To install by hand instead, copy the `NoteForge.vst3` folder into `C:\Program Fi
 | See what a control does | Hover over it for about 2 seconds |
 | Reset a knob or type a value | Right-click it |
 | Zoom time | Mouse wheel over the ruler (like FL) |
+| Change a note's pitch | Drag it up or down. It plays back when you let go |
+| Change a note's length | Drag its left or right edge |
+| Reshape a slide | Slide tool: drag the pitch line up or down (Shift = small area, Ctrl = large) |
+| Snap time to the grid | Magnet button next to the pitch snap menu. Alt ignores it for one move |
+| Change vibrato or drift (Main tool) | Drag the strip just above the note (vibrato) or just below it (drift) |
+| Snap a note to pitch | Double-click it. Ctrl+A first does the whole take |
+| Split, merge, flatten, reset | Right-click the note |
+| Put a gap between two joined notes | Right-click a note, *Cut from next note*. Or with the Split tool, click the line between them |
 | Undo / redo | Ctrl+Z / Ctrl+Y |
 | Transpose a note | ↑ / ↓ (Alt = 10 cents) |
-| Play / stop from the marker | P |
+| Move a note by a few cents | Hold Shift while dragging it up or down. Each pixel is 1 cent, with no snapping |
+| Play / stop from the marker | Space or P |
+| Switch tool | Keys 1 to 9. Press the same key again to go back to Main |
 | Mute a note | Delete |
 
 ### Optional: let NoteForge move FL's playhead

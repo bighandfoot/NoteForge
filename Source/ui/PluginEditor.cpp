@@ -6,14 +6,15 @@ namespace
 {
     struct ToolInfo { Tool tool; const char* name; const char* tip; };
     const ToolInfo toolInfos[] = {
-        { Tool::main,       "Main",    "Main tool (1): drag notes up/down in pitch and left/right in time, drag a note edge to stretch it, double-click to snap to the nearest note. Hold Alt for free pitch." },
-        { Tool::pitch,      "Pitch",   "Pitch tool (2): drag notes up/down only. Double-click snaps the pitch centre. Alt = no snapping." },
+        { Tool::main,       "Main",    "Main tool (1): drag notes up/down in pitch and left/right in time, drag a note edge to stretch it, double-click to snap to the nearest note. Hold Shift to move the pitch by cents. Hold Alt for free pitch." },
+        { Tool::pitch,      "Pitch",   "Pitch tool (2): drag notes up/down only. Double-click snaps the pitch centre. Shift = move by cents. Alt = no snapping." },
         { Tool::time,       "Time",    "Time tool (3): move notes or drag their edges to stretch. Double-click restores the original timing." },
         { Tool::modulation, "Vibrato", "Pitch modulation tool (4): drag up/down to deepen or flatten vibrato. Double-click toggles flat / original." },
         { Tool::drift,      "Drift",   "Pitch drift tool (5): drag to straighten or exaggerate slow pitch drift and scoops. Double-click toggles straight / original." },
         { Tool::formant,    "Formant", "Formant tool (6): drag up/down to shift the vocal character without changing pitch. Double-click resets." },
         { Tool::amplitude,  "Amp",     "Amplitude tool (7): drag up/down to change a note's level. Double-click resets. Delete key mutes." },
-        { Tool::split,      "Split",   "Note separation tool (8): click inside a note to split it. Alt+click merges it with the next note." },
+        { Tool::split,      "Split",   "Note separation tool (8): click inside a note to split it. Click right on the line between two joined notes to cut them apart with a silent gap. Alt+click merges it with the next note." },
+        { Tool::slide,      "Slide",   "Slide tool (9): drag the pitch line up or down at any spot to reshape a slide or scoop, without moving the rest of the note. Shift = small area, Ctrl = large area. Double-click clears it." },
     };
 
     // ------------------------------------------------------------- popups
@@ -68,10 +69,13 @@ namespace
     class QuantizePanel : public juce::Component
     {
     public:
-        explicit QuantizePanel (std::function<void (double, float)> apply) : onApply (std::move (apply))
+        QuantizePanel (std::function<void (double, float)> apply, double magnetGridBeats, const juce::String& magnetName)
+            : onApply (std::move (apply)), magnetBeats (magnetGridBeats)
         {
+            if (magnetBeats > 0.0)
+                grid.addItem ("Same as magnet (" + magnetName + ")", magnetId);
             grid.addItemList ({ "1/4 note", "1/8 note", "1/16 note", "1/32 note" }, 1);
-            grid.setSelectedId (3);
+            grid.setSelectedId (magnetBeats > 0.0 ? magnetId : 3);
             amount.setRange (0.0, 100.0, 1.0);
             amount.setValue (100.0);
             amount.setTextValueSuffix (" %");
@@ -83,7 +87,8 @@ namespace
             applyButton.onClick = [this]
             {
                 const double beats[] = { 1.0, 0.5, 0.25, 0.125 };
-                onApply (beats[juce::jlimit (0, 3, grid.getSelectedId() - 1)], (float) amount.getValue() / 100.0f);
+                const double chosen = grid.getSelectedId() == magnetId ? magnetBeats : beats[juce::jlimit (0, 3, grid.getSelectedId() - 1)];
+                onApply (chosen, (float) amount.getValue() / 100.0f);
                 if (auto* box = findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
             };
             setSize (300, 110);
@@ -97,7 +102,9 @@ namespace
             applyButton.setBounds (r.removeFromBottom (28));
         }
     private:
+        static constexpr int magnetId = 10;
         std::function<void (double, float)> onApply;
+        double magnetBeats = 0.0;
         juce::ComboBox grid;
         juce::Slider amount { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
         juce::Label gridLabel, amountLabel;
@@ -112,6 +119,7 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
                 [&p] { return p.getLatencySamples() * 1000.0 / juce::jmax (1.0, p.getCurrentSampleRate()); })
 {
     setLookAndFeel (&lnf);
+    setWantsKeyboardFocus (true);
 
     state.playheadSample = [this]
     {
@@ -141,7 +149,7 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
     };
     liveView.resetDiagnostics = [this] { proc.resetMeter(); };
     state.snap = (SnapMode) (int) proc.uiState.getProperty ("snap", (int) SnapMode::chromatic);
-    state.follow = proc.uiState.getProperty ("follow", true);
+    state.magnet = juce::jlimit (0, numMagnetOptions - 1, (int) proc.uiState.getProperty ("magnet", 0));
     noteEditor.setSpectrumVisible (proc.uiState.getProperty ("spectrum", true));
     syncScale();
 
@@ -223,15 +231,7 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
         noteEditor.setSpectrumVisible (spectrumButton.getToggleState());
         proc.uiState.setProperty ("spectrum", spectrumButton.getToggleState(), nullptr);
     };
-    followButton.setClickingTogglesState (true);
-    followButton.setToggleState (state.follow, juce::dontSendNotification);
-    followButton.setTooltip ("Scroll with the playhead");
-    followButton.onClick = [this]
-    {
-        state.follow = followButton.getToggleState();
-        proc.uiState.setProperty ("follow", state.follow, nullptr);
-    };
-    for (auto* b : { &undoButton, &redoButton, &fitButton, &spectrumButton, &followButton })
+    for (auto* b : { &undoButton, &redoButton, &fitButton, &spectrumButton })
         addAndMakeVisible (b);
 
     // ---- row 2 ----
@@ -244,6 +244,12 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
         proc.uiState.setProperty ("snap", (int) state.snap, nullptr);
     };
     addAndMakeVisible (snapBox);
+
+    magnetButton.setTooltip ("Time magnet, like FL Studio's: click to choose what notes, note edges and the marker snap to. "
+                             "The grid shows those lines. Hold Alt while dragging to turn it off for that move.");
+    magnetButton.onClick = [this] { showMagnetMenu(); };
+    updateMagnetButton();
+    addAndMakeVisible (magnetButton);
 
     keyLabel.setText ("Key", juce::dontSendNotification);
     keyLabel.setJustificationType (juce::Justification::centredRight);
@@ -338,6 +344,51 @@ NoteForgeEditor::~NoteForgeEditor()
     setLookAndFeel (nullptr);
 }
 
+bool NoteForgeEditor::keyPressed (const juce::KeyPress& k)
+{
+    if (k.getKeyCode() != juce::KeyPress::spaceKey || k.getModifiers().isAnyModifierKeyDown() || proc.isLiveMode())
+        return false;
+    const auto now = juce::Time::getMillisecondCounter();
+    const bool autoRepeat = spaceHeld && now - lastSpaceMs < 700;
+    lastSpaceMs = now;
+    if (autoRepeat)
+        return true;
+    spaceHeld = true;
+    return noteEditor.spaceBar();
+}
+
+bool NoteForgeEditor::keyStateChanged (bool)
+{
+    if (! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey))
+        spaceHeld = false;
+    return false;
+}
+
+void NoteForgeEditor::updateMagnetButton()
+{
+    magnetButton.setSetting (magnetOptions[state.magnet].shortName, magnetOptions[state.magnet].beats != 0.0);
+}
+
+void NoteForgeEditor::showMagnetMenu()
+{
+    juce::PopupMenu m;
+    for (int i = 0; i < numMagnetOptions; ++i)
+    {
+        m.addItem (i + 1, magnetOptions[i].menuName, true, state.magnet == i);
+        if (i == 1) m.addSeparator();
+    }
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (magnetButton),
+                     [safe = juce::Component::SafePointer<NoteForgeEditor> (this)] (int choice)
+                     {
+                         if (safe == nullptr || choice == 0)
+                             return;
+                         safe->state.magnet = choice - 1;
+                         safe->proc.uiState.setProperty ("magnet", safe->state.magnet, nullptr);
+                         safe->updateMagnetButton();
+                         safe->noteEditor.repaint();
+                     });
+}
+
 void NoteForgeEditor::updateToolButtons()
 {
     for (int i = 0; i < toolButtons.size(); ++i)
@@ -367,7 +418,7 @@ void NoteForgeEditor::updateMode()
     liveView.setVisible (live);
     for (auto* b : toolButtons) b->setVisible (! live);
     for (juce::Component* c : { (juce::Component*) &undoButton, (juce::Component*) &redoButton, (juce::Component*) &fitButton,
-                                (juce::Component*) &spectrumButton, (juce::Component*) &followButton, (juce::Component*) &snapBox,
+                                (juce::Component*) &spectrumButton, (juce::Component*) &snapBox, (juce::Component*) &magnetButton,
                                 (juce::Component*) &transferButton, (juce::Component*) &toStartButton, (juce::Component*) &playButton,
                                 (juce::Component*) &importButton, (juce::Component*) &linkButton,
                                 (juce::Component*) &detectKeyButton, (juce::Component*) &correctButton,
@@ -475,7 +526,8 @@ void NoteForgeEditor::showCorrectPitch()
 
 void NoteForgeEditor::showQuantize()
 {
-    auto panel = std::make_unique<QuantizePanel> ([this] (double beats, float amount) { noteEditor.quantizeTimeMacro (beats, amount); });
+    auto panel = std::make_unique<QuantizePanel> ([this] (double beats, float amount) { noteEditor.quantizeTimeMacro (beats, amount); },
+                                                  noteEditor.currentMagnetBeats(), magnetOptions[state.magnet].shortName);
     juce::CallOutBox::launchAsynchronously (std::move (panel), quantizeButton.getScreenBounds(), nullptr);
 }
 
@@ -570,17 +622,19 @@ void NoteForgeEditor::resized()
     row1.removeFromLeft (10);
     for (auto* b : toolButtons)
     {
-        b->setBounds (row1.removeFromLeft (54));
-        row1.removeFromLeft (3);
+        b->setBounds (row1.removeFromLeft (50));
+        row1.removeFromLeft (2);
     }
-    row1.removeFromRight (110); // logo
-    for (auto* b : { &redoButton, &undoButton, &fitButton, &followButton, &spectrumButton })
+    row1.removeFromRight (96); // logo
+    for (auto* b : { &redoButton, &undoButton, &fitButton, &spectrumButton })
     {
-        b->setBounds (row1.removeFromRight (b == &spectrumButton ? 76 : 56));
-        row1.removeFromRight (4);
+        b->setBounds (row1.removeFromRight (b == &spectrumButton ? 70 : b == &fitButton ? 38 : 46));
+        row1.removeFromRight (3);
     }
 
     snapBox.setBounds (row2.removeFromLeft (150));
+    row2.removeFromLeft (6);
+    magnetButton.setBounds (row2.removeFromLeft (92));
     row2.removeFromLeft (10);
     keyLabel.setBounds (row2.removeFromLeft (32));
     row2.removeFromLeft (4);

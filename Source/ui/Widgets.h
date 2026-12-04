@@ -4,6 +4,46 @@
 
 namespace nf
 {
+// FL Studio-style magnet: a horseshoe icon and the current snap setting; lights up while it is on.
+class MagnetButton : public juce::Button
+{
+public:
+    MagnetButton() : juce::Button ("Magnet") {}
+    void setSetting (const juce::String& text, bool isOn) { label = text; on = isOn; repaint(); }
+
+    void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (down ? theme::panel.brighter (0.2f) : highlighted ? theme::panel.brighter (0.1f) : theme::panel);
+        g.fillRoundedRectangle (r, 4.0f);
+        g.setColour (on ? theme::accent : theme::border);
+        g.drawRoundedRectangle (r, 4.0f, 1.0f);
+
+        auto icon = r.removeFromLeft (r.getHeight()).reduced (5.5f);
+        const auto colour = on ? theme::accent : theme::textDim;
+        juce::Path arc;
+        const float radius = icon.getWidth() * 0.5f - 1.5f;
+        arc.addCentredArc (icon.getCentreX(), icon.getY() + radius + 1.5f, radius, radius, 0.0f,
+                           -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
+        arc.lineTo (icon.getCentreX() + radius, icon.getBottom() - 1.0f);
+        arc.startNewSubPath (icon.getCentreX() - radius, icon.getY() + radius + 1.5f);
+        arc.lineTo (icon.getCentreX() - radius, icon.getBottom() - 1.0f);
+        g.setColour (colour);
+        g.strokePath (arc, juce::PathStrokeType (3.0f));
+        g.setColour (theme::text);
+        g.fillRect (icon.getCentreX() - radius - 1.5f, icon.getBottom() - 3.0f, 3.0f, 3.0f);
+        g.fillRect (icon.getCentreX() + radius - 1.5f, icon.getBottom() - 3.0f, 3.0f, 3.0f);
+
+        g.setColour (on ? theme::text : theme::textDim);
+        g.setFont (juce::FontOptions (12.5f));
+        g.drawText (label, r.reduced (2.0f, 0.0f), juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label;
+    bool on = false;
+};
+
 // Slider/knob with a right-click menu (reset to default, type in a value), a hover highlight,
 // and a help text that is shown as a tooltip and reported to an optional help strip on hover.
 class ParamSlider : public juce::Slider

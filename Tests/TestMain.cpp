@@ -381,6 +381,170 @@ static std::vector<std::vector<float>> readAudioFile (const juce::File& f, doubl
     return out;
 }
 
+// ---- what a note-length edit does to the sound, measured through the real engine (partial render and all) ----
+struct StretchResult
+{
+    double seamDb = -200, seamJump = 0, maxDev = 0, maxLevelDb = 0;
+    int devFrames = 0, voicedFrames = 0, clicksOut = 0, clicksIn = 0, buzz = 0, breath = 0;
+    double maxExpand = 1;
+};
+
+static bool dumpProblems = false;
+static StretchResult stretchCase (Engine& eng, const std::vector<float>& x, double sr, const std::vector<Note>& base,
+                                  int idx, bool leftEdge, double delta)
+{
+    StretchResult r;
+    const auto ap = eng.getAnalysis();
+    const auto& a = *ap;
+    eng.setNotes (base);
+    eng.renderBlocking();
+    auto e = base;
+    if (delta != 0.0)
+        stretchNoteEdge (e, base, idx, leftEdge, delta, a);
+    eng.setNotes (e);
+    eng.renderBlocking();
+    const auto partial = eng.getRenderedCopy()[0];
+    const auto range = eng.getLastRenderedRange();
+
+    const auto& nb = e[(size_t) idx];
+    const int n = (int) x.size();
+    const int c0 = juce::jmax (0, (int) (juce::jmin (base[(size_t) idx].outStart, nb.outStart) - 0.5 * sr));
+    const int c1 = juce::jmin (n, (int) (juce::jmax (base[(size_t) idx].outEnd, nb.outEnd) + 0.8 * sr));
+
+    // what a complete render of these notes would give, through the end of the region the edit could disturb
+    const int fullEnd = juce::jmin (n, juce::jmax (c1, range.getEnd() + (int) (0.5 * sr)));
+    const int fullStart = juce::jmin (c0, range.getStart());
+    std::vector<std::vector<float>> outs;
+    renderTake ({ x.data() }, a, e, outs, fullStart, fullEnd);
+    const auto& full = outs[0];
+
+    // seam: is the part kept from the previous render what a complete render would have produced?
+    if (range.getEnd() < fullEnd)
+    {
+        double de = 0, se = 0;
+        const int s = range.getEnd(), t = juce::jmin (fullEnd, s + (int) (0.1 * sr));
+        for (int i = s; i < t; ++i) { se += full[(size_t) i] * full[(size_t) i]; de += std::pow (full[(size_t) i] - partial[(size_t) i], 2); }
+        r.seamDb = se > 1e-9 ? 10 * std::log10 ((de + 1e-20) / se) : -200.0;
+        if (s > 64 && s + 64 < n)
+        {
+            double typical = 0;
+            for (int i = s - 64; i < s + 64; ++i) typical += std::abs (partial[(size_t) i + 1] - partial[(size_t) i]);
+            typical /= 128;
+            r.seamJump = std::abs (partial[(size_t) s] - partial[(size_t) s - 1]) / juce::jmax (typical, 1e-6);
+        }
+    }
+
+    // pitch and level against what this edit should give, frame by frame
+    TimeMap tm;
+    tm.build (e, a.hop, a.numSamples);
+    const auto curves = buildCurves (a, e);
+    std::vector<float> crop (partial.begin() + c0, partial.begin() + c1);
+    const auto oa = analyzeTake (crop.data(), (int) crop.size(), sr).analysis;
+    const float gate = std::pow (10.0f, -50.0f / 20.0f);
+    for (int k = 4; k < oa.numFrames() - 4; ++k)
+    {
+        const double t = c0 + (double) k * oa.hop;
+        const int fi = (int) std::lround (tm.toInput (t) / a.hop);
+        if (fi < 3 || fi >= a.numFrames() - 3) continue;
+        const bool stableIn = a.voiced[(size_t) fi] && a.voiced[(size_t) fi - 3] && a.voiced[(size_t) fi + 3]
+                              && std::abs (a.midi[(size_t) fi + 3] - a.midi[(size_t) fi - 3]) < 0.6f
+                              && std::abs (curves.shift[(size_t) fi + 3] - curves.shift[(size_t) fi - 3]) < 0.3f;
+        if (stableIn && oa.voiced[(size_t) k] && a.rms[(size_t) fi] > gate)
+        {
+            const float want = a.midi[(size_t) fi] + curves.shift[(size_t) fi];
+            const double d = std::abs (oa.midi[(size_t) k] - want);
+            ++r.voicedFrames;
+            if (d > 0.4)
+            {
+                ++r.devFrames;
+                if (dumpProblems) std::printf ("      off-pitch %.1f st at %.3fs  (note %.3f-%.3f, was %.3f-%.3f)\n", d, t / sr, nb.outStart / sr, nb.outEnd / sr,
+                                               base[(size_t) idx].outStart / sr, base[(size_t) idx].outEnd / sr);
+            }
+            r.maxDev = juce::jmax (r.maxDev, d);
+        }
+        if (a.rms[(size_t) fi] > gate)
+        {
+            // level over the same stretch of the performance, not over the same number of samples
+            const int w = (int) (0.012 * sr);
+            const double i0 = tm.toInput (t - w), i1 = tm.toInput (t + w);
+            const double wantRms = rmsIn (x, sr, i0 / sr, i1 / sr) * curves.gain[(size_t) fi];
+            const double gotRms = rmsIn (partial, sr, (t - w) / sr, (t + w) / sr);
+            const double db = 20 * std::log10 ((gotRms + 1e-6) / (wantRms + 1e-6));
+            if (dumpProblems && std::abs (db) > 5.0)
+                std::printf ("      level %+.1f dB at %.3fs  (note %.3f-%.3f, was %.3f-%.3f)\n", db, t / sr, nb.outStart / sr, nb.outEnd / sr,
+                             base[(size_t) idx].outStart / sr, base[(size_t) idx].outEnd / sr);
+            r.maxLevelDb = juce::jmax (r.maxLevelDb, db);
+        }
+        if (! a.voiced[(size_t) fi] && a.rms[(size_t) fi] > gate && a.aperiodicity[(size_t) fi] > 0.3f)
+        {
+            ++r.breath;
+            if (oa.aperiodicity[(size_t) k] < 0.15f) ++r.buzz;
+        }
+    }
+    r.clicksOut = countClicks (partial, sr, c0 / sr, c1 / sr);
+    if (dumpProblems)
+    {
+        // where the clicks are that the input does not have
+        for (double w = c0 / sr; w + 0.02 < c1 / sr; w += 0.02)
+            if (const int co = countClicks (partial, sr, w, w + 0.02); co > 0 && countClicks (x, sr, tm.toInput (w * sr) / sr - 0.01, tm.toInput ((w + 0.02) * sr) / sr + 0.01) == 0)
+                std::printf ("      click at %.3fs  input %.3fs (note %.3f-%.3f, was %.3f-%.3f)\n", w, tm.toInput (w * sr) / sr, nb.outStart / sr, nb.outEnd / sr,
+                             base[(size_t) idx].outStart / sr, base[(size_t) idx].outEnd / sr);
+    }
+    r.clicksIn = countClicks (x, sr, c0 / sr, c1 / sr);
+    for (double s = c0; s < c1; s += a.hop)
+    {
+        const double i0 = tm.toInput (s), i1 = tm.toInput (s + a.hop);
+        if (i1 > i0 + 1.0) r.maxExpand = juce::jmax (r.maxExpand, a.hop / (i1 - i0));
+    }
+    return r;
+}
+
+// NF_STRETCH_WAV=<file>: lengthen and shorten notes of a real recording and report anything that goes wrong.
+static int stretchReport (const juce::File& wav)
+{
+    double sr = 44100;
+    auto chans = readAudioFile (wav, sr);
+    if (chans.empty()) return 1;
+    std::vector<float> x (chans[0].size(), 0.0f);
+    for (auto& c : chans) for (size_t i = 0; i < x.size(); ++i) x[i] += c[i] / (float) chans.size();
+    Engine eng;
+    eng.loadTakeBlocking (x, sr, 0);
+    eng.renderBlocking();
+    const auto orig = eng.getNotes();
+    std::vector<int> picks;
+    for (int i = 1; i + 1 < (int) orig.size(); ++i)
+        if ((orig[(size_t) i].outEnd - orig[(size_t) i].outStart) / sr > 0.15) picks.push_back (i);
+    const int step = juce::jmax (1, (int) picks.size() / 14);
+    for (bool tuned : { false, true })
+    {
+        auto base = orig;
+        if (tuned) { for (auto& n : base) n.selected = true; correctPitch (base, 1.0f, 0.5f, nullptr); for (auto& n : base) n.selected = false; }
+        std::printf ("== %s notes (%d notes, testing every %d)\n", tuned ? "pitch-corrected" : "untuned", (int) base.size(), step);
+        struct C { const char* name; bool left; double frac; };
+        for (const C& c : { C { "no edit", false, 0.0 }, C { "end +30%", false, 0.3 }, C { "end +100%", false, 1.0 }, C { "end -30%", false, -0.3 }, C { "end -60%", false, -0.6 },
+                            C { "start +30%", true, -0.3 }, C { "start +100%", true, -1.0 }, C { "start -30%", true, 0.3 }, C { "start -60%", true, 0.6 } })
+        {
+            StretchResult sum; double worstSeam = -200, worstJump = 0, worstDev = 0, worstLevel = 0, worstExp = 1; int count = 0, seams = 0, wIdx = -1;
+            for (size_t p = 0; p < picks.size(); p += (size_t) step)
+            {
+                const int i = picks[p];
+                const double L = base[(size_t) i].outEnd - base[(size_t) i].outStart;
+                dumpProblems = juce::SystemStats::getEnvironmentVariable ("NF_STRETCH_DUMP", {}) == juce::String (c.name) && tuned;
+                const auto r = stretchCase (eng, x, sr, base, i, c.left, c.frac * L);
+                ++count;
+                sum.devFrames += r.devFrames; sum.voicedFrames += r.voicedFrames; sum.clicksOut += r.clicksOut; sum.clicksIn += r.clicksIn; sum.buzz += r.buzz; sum.breath += r.breath;
+                if (r.seamDb > -40) ++seams;
+                if (r.seamDb > worstSeam) { worstSeam = r.seamDb; wIdx = i; }
+                worstJump = juce::jmax (worstJump, r.seamJump); worstDev = juce::jmax (worstDev, r.maxDev); worstLevel = juce::jmax (worstLevel, r.maxLevelDb); worstExp = juce::jmax (worstExp, r.maxExpand);
+            }
+            std::printf ("  %-12s bad seams %2d/%d (worst %6.1f dB note %d, jump x%4.1f)  off-pitch %4d/%d (max %4.1f st)  clicks %3d (input %3d)  buzz %3d/%d  level +%4.1f dB  expand x%.1f\n",
+                         c.name, seams, count, worstSeam, wIdx, worstJump, sum.devFrames, sum.voicedFrames, worstDev, sum.clicksOut, sum.clicksIn, sum.buzz, sum.breath, worstLevel, worstExp);
+            std::fflush (stdout);
+        }
+    }
+    return 0;
+}
+
 static int realRecordingReport (const juce::File& wav, const juce::File& outDir);
 
 int main()
@@ -428,6 +592,11 @@ int main()
         writeWav (od.getChildFile ("a_before.wav"), ma, ra);
         writeWav (od.getChildFile ("b_after_aligned.wav"), bAligned, ra);
         return 0;
+    }
+    if (auto sw = juce::SystemStats::getEnvironmentVariable ("NF_STRETCH_WAV", {}); sw.isNotEmpty())
+    {
+        juce::ScopedJuceInitialiser_GUI gui;
+        return stretchReport (juce::File (sw));
     }
     if (auto realPath = juce::SystemStats::getEnvironmentVariable ("NF_REAL_WAV", {}); realPath.isNotEmpty())
     {
@@ -1169,6 +1338,179 @@ int main()
         check (snr (x, p2, c0s, c1s) > 40.0, "reverted C4 back to original (SNR dB)", snr (x, p2, c0s, c1s));
     }
 
+    std::printf ("== note length edits stay clean\n");
+    {
+        // sung legato on one breath: with no pause after an edit, the new grains stay out of step with the old ones
+        const std::vector<RealNote> rn { { 0.15, 0.8, 57.0f, false, 0, 1 }, { 0.95, 0.7, 60.0f, true, 1, 1 }, { 1.65, 0.8, 62.0f, true, 1, 1 },
+                                         { 2.45, 0.8, 59.0f, true, 1, 1 }, { 3.25, 0.7, 57.0f, true, 1, 1 } };
+        const auto rv = synthRealVoice (sr, rn, 4.2, 77);
+        Engine eng;
+        eng.loadTakeBlocking (rv, sr, 0);
+        eng.renderBlocking();
+        auto base = eng.getNotes();
+        for (auto& n : base) { n.selected = false; n.pitchOffset += 0.37f; } // every later note is pitch-shifted, as after Correct Pitch
+        eng.setNotes (base);
+        eng.renderBlocking();
+        check (base.size() >= 4, "test voice has several notes", (double) base.size());
+        struct C { const char* name; bool left; double frac; };
+        for (const C& c : { C { "end +50%", false, 0.5 }, C { "end -40%", false, -0.4 }, C { "start +50%", true, -0.5 }, C { "start -40%", true, 0.4 } })
+            for (int i = 1; i < 3 && i < (int) base.size(); ++i)
+            {
+                const double L = base[(size_t) i].outEnd - base[(size_t) i].outStart;
+                const auto r = stretchCase (eng, rv, sr, base, i, c.left, c.frac * L);
+                const juce::String name = juce::String (c.name) + " note " + juce::String (i) + ": ";
+                check (r.seamDb < -60.0, (name + "audio after the re-rendered part matches a full render (dB)").toRawUTF8(), r.seamDb);
+                check (r.seamJump < 6.0, (name + "no jump where the render joins (x typical step)").toRawUTF8(), r.seamJump);
+                check (r.clicksOut <= r.clicksIn + 1, (name + "no new clicks").toRawUTF8(), (double) r.clicksOut);
+            }
+
+        // pulling the pitch line changes the sound there, and only there
+        {
+            auto e = base;
+            auto& n = e[1];
+            const int mid = (n.startFrame + n.endFrame) / 2;
+            const auto& ra = *eng.getAnalysis();
+            pullPitchLine (n, base[1], (double) mid, 15.0, -3.0f);
+            eng.setNotes (e);
+            eng.renderBlocking();
+            const auto partial = eng.getRenderedCopy()[0];
+            std::vector<float> full;
+            renderTake (rv.data(), ra, e, full);
+            double de = 0, se = 0;
+            for (size_t i = 0; i < full.size(); ++i) { se += full[i] * full[i]; de += std::pow (full[i] - partial[i], 2); }
+            check (10 * std::log10 (se / juce::jmax (de, 1e-20)) > 90.0, "pulled line: partial render matches a full render (SNR dB)", 10 * std::log10 (se / juce::jmax (de, 1e-20)));
+            const auto oa = analyzeTake (partial.data(), (int) partial.size(), sr).analysis;
+            const float gotMid = oa.midi[(size_t) mid] - ra.midi[(size_t) mid];
+            check (std::abs (gotMid - (base[1].pitchOffset - 3.0f)) < 0.3f, "pulled line: the output pitch moved there (semitones)", gotMid);
+            const int away = mid + 30; // about 170 ms later, outside the pulled area
+            const float gotAway = oa.midi[(size_t) away] - ra.midi[(size_t) away];
+            check (std::abs (gotAway - base[1].pitchOffset) < 0.2f, "pulled line: the rest of the note did not (semitones)", gotAway);
+            check (countClicks (partial, sr, 0.0, partial.size() / sr) <= countClicks (rv, sr, 0.0, rv.size() / sr) + 1, "pulled line: no new clicks", (double) countClicks (partial, sr, 0.0, partial.size() / sr));
+
+            auto s = e;
+            splitNote (s, 1, mid, ra);
+            check (s[1].bend.size() + s[2].bend.size() == n.bend.size() && s[2].bend.front() == n.bend[(size_t) (mid - n.startFrame)], "pulled line survives a split", (double) s[2].bend.size());
+            auto merged = s;
+            mergeWithNext (merged, 1, ra);
+            check (merged[1].bend == n.bend, "  and a merge", (double) merged[1].bend.size());
+
+            Engine eng2;
+            juce::MemoryOutputStream mos;
+            eng.saveState().writeToStream (mos);
+            eng2.loadState (juce::ValueTree::readFromData (mos.getData(), mos.getDataSize()));
+            check (eng2.getNotes()[1].bend == n.bend, "pulled line is saved with the project", (double) eng2.getNotes()[1].bend.size());
+            eng.setNotes (base);
+            eng.renderBlocking();
+        }
+
+        // cutting two joined notes apart: real silence between them, and they stop following each other
+        {
+            const auto& ra = *eng.getAnalysis();
+            int left = -1;
+            for (int i = 0; i + 1 < (int) base.size(); ++i)
+                if (canCutBetween (base[(size_t) i], base[(size_t) i + 1], ra.hop)) { left = i; break; }
+            check (left >= 0, "test voice has joined notes", (double) left);
+            if (left >= 0)
+            {
+                auto e = base;
+                check (cutBetweenNotes (e, left, ra), "two joined notes can be cut apart", (double) left);
+                const double gapS = e[(size_t) left].outEnd, gapE = e[(size_t) left + 1].outStart;
+                check (e[(size_t) left + 1].outStart == base[(size_t) left + 1].outStart && gapE - gapS > 0.04 * sr, "the cut opens a gap without moving the next note (ms)", (gapE - gapS) / sr * 1000.0);
+                check (isCutApart (e[(size_t) left], e[(size_t) left + 1], ra.hop), "the gap counts as a cut", 1.0);
+
+                eng.setNotes (e);
+                eng.renderBlocking();
+                const auto cut = eng.getRenderedCopy()[0];
+                const double loud = rmsIn (rv, sr, gapS / sr - 0.25, gapS / sr - 0.03);
+                const double inGap = rmsIn (cut, sr, (gapS + 0.012 * sr) / sr, (gapE - 0.012 * sr) / sr);
+                check (inGap < loud * 0.003, "the gap is silent (dB below the voice)", 20 * std::log10 (inGap / loud + 1e-9));
+                // the sound next to the cut, against the same moment of the original
+                const double srcEnd = e[(size_t) left].inEnd (ra.hop) / sr, srcStart = e[(size_t) left + 1].inStart (ra.hop) / sr;
+                const double before = rmsIn (cut, sr, gapS / sr - 0.025, gapS / sr - 0.005), beforeSrc = rmsIn (rv, sr, srcEnd - 0.025, srcEnd - 0.005);
+                const double afterGap = rmsIn (cut, sr, gapE / sr + 0.008, gapE / sr + 0.03), afterSrc = rmsIn (rv, sr, srcStart + 0.008, srcStart + 0.03);
+                std::printf ("    next to the cut: before %.1f dB (original %.1f), after %.1f dB (original %.1f), voice %.1f dB\n", 20 * std::log10 (before), 20 * std::log10 (beforeSrc), 20 * std::log10 (afterGap), 20 * std::log10 (afterSrc), 20 * std::log10 (loud));
+                check (std::abs (20 * std::log10 (before / beforeSrc)) < 2.5, "the note before the cut keeps its level up to the cut (dB)", 20 * std::log10 (before / beforeSrc));
+                check (std::abs (20 * std::log10 (afterGap / afterSrc)) < 2.5, "the note after the cut comes in at its own level (dB)", 20 * std::log10 (afterGap / afterSrc));
+                check (countClicks (cut, sr, gapS / sr - 0.05, gapE / sr + 0.05) == 0, "no clicks at the cut", (double) countClicks (cut, sr, gapS / sr - 0.05, gapE / sr + 0.05));
+                std::vector<float> full;
+                renderTake (rv.data(), ra, e, full);
+                double de = 0, se = 0;
+                for (size_t i = 0; i < full.size(); ++i) { se += full[i] * full[i]; de += std::pow (full[i] - cut[i], 2); }
+                check (10 * std::log10 (se / juce::jmax (de, 1e-20)) > 90.0, "cut: partial render matches a full render (SNR dB)", 10 * std::log10 (se / juce::jmax (de, 1e-20)));
+
+                // once apart, moving one leaves the other alone
+                auto moved = e;
+                for (auto& n : moved) n.selected = false;
+                moved[(size_t) left + 1].selected = true;
+                const auto init = moved;
+                moveNotesInTime (moved, init, 0.05 * sr, ra);
+                check (moved[(size_t) left].outEnd == e[(size_t) left].outEnd, "after a cut, moving the next note does not drag this one", moved[(size_t) left].outEnd - e[(size_t) left].outEnd);
+                auto stretched = e;
+                stretchNoteEdge (stretched, e, left, false, -0.03 * sr, ra);
+                check (stretched[(size_t) left + 1].outStart == e[(size_t) left + 1].outStart, "  and dragging this note's end does not drag the next", stretched[(size_t) left + 1].outStart - e[(size_t) left + 1].outStart);
+
+                // from the editor: right-click menu, and a Split-tool click right on the join
+                eng.setNotes (base);
+                eng.renderBlocking();
+                EditorState es2;
+                NoteEditor ed2 (eng, es2);
+                ed2.setSize (1200, 560);
+                ed2.zoomToFit();
+                ed2.runEditMenuChoice (10, left, 0.0);
+                check (isCutApart (ed2.getNotes()[(size_t) left], ed2.getNotes()[(size_t) left + 1], ra.hop), "right-click: cut from next note", 1.0);
+                ed2.undo();
+                ed2.refreshFromEngine();
+                check (canCutBetween (ed2.getNotes()[(size_t) left], ed2.getNotes()[(size_t) left + 1], ra.hop), "  and it undoes", 1.0);
+
+                es2.tool = Tool::split;
+                auto src2 = juce::Desktop::getInstance().getMainMouseSource();
+                auto m2 = [&] (juce::Point<float> p)
+                { return juce::MouseEvent (src2, p, juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &ed2, &ed2, juce::Time::getCurrentTime(), p, juce::Time::getCurrentTime(), 1, false); };
+                const float joinX = 56.0f + (float) ((base[(size_t) left].outEnd - ed2.getViewStart()) / ed2.getSamplesPerPixel());
+                float joinY = -1.0f;
+                for (float y = 30.0f; y < 530.0f && joinY < 0.0f; y += 1.0f)
+                {
+                    ed2.mouseMove (m2 ({ joinX - 3.0f, y }));
+                    if (ed2.getMouseCursor() == juce::MouseCursor (juce::MouseCursor::IBeamCursor)) joinY = y + 3.0f;
+                }
+                check (joinY > 0.0f, "Split tool finds the join between the notes", joinY);
+                ed2.mouseDown (m2 ({ joinX - 2.0f, joinY }));
+                ed2.mouseUp (m2 ({ joinX - 2.0f, joinY }));
+                check (ed2.getNotes().size() == base.size() && isCutApart (ed2.getNotes()[(size_t) left], ed2.getNotes()[(size_t) left + 1], ra.hop), "Split tool: clicking the join cuts instead of splitting", (double) ed2.getNotes().size());
+                eng.setNotes (base);
+                eng.renderBlocking();
+            }
+        }
+
+        // a stretched breath must stay noise: no pattern from re-using the same scrap of noise
+        auto noisy = synthRealVoice (sr, { { 0.15, 0.7, 57.0f, false, 0, 1 }, { 1.5, 0.7, 60.0f, false, 1, 2 } }, 2.6, 5);
+        juce::Random rng (99);
+        const int ns0 = (int) (0.92 * sr), ns1 = (int) (1.42 * sr);
+        for (int i = ns0; i < ns1; ++i) noisy[(size_t) i] += 0.08f * (rng.nextFloat() * 2.0f - 1.0f);
+        const auto nr = analyzeTake (noisy.data(), (int) noisy.size(), sr);
+        auto ne = nr.notes;
+        check (ne.size() == 2, "breath test: two notes around the noise", (double) ne.size());
+        if (ne.size() == 2)
+        {
+            const auto init = ne;
+            stretchNoteEdge (ne, init, 0, false, -0.5 * (init[0].outEnd - init[0].outStart), nr.analysis);
+            std::vector<float> y;
+            renderTake (noisy.data(), nr.analysis, ne, y);
+            TimeMap tm;
+            tm.build (ne, nr.analysis.hop, nr.analysis.numSamples);
+            const int o0 = (int) tm.toOutput (ns0 + 2000.0), o1 = (int) tm.toOutput (ns1 - 2000.0);
+            double zero = 0, peak = 0;
+            for (int i = o0; i < o1; ++i) zero += y[(size_t) i] * y[(size_t) i];
+            for (int lag = 90; lag < 1200; ++lag)
+            {
+                double c = 0;
+                for (int i = o0; i + lag < o1; ++i) c += y[(size_t) i] * y[(size_t) (i + lag)];
+                peak = juce::jmax (peak, std::abs (c));
+            }
+            check (o1 - o0 > 8000 && peak / zero < 0.12, "stretched breath has no repeating pattern (autocorrelation peak)", peak / zero);
+        }
+    }
+
     std::printf ("== stereo take\n");
     {
         std::vector<std::vector<float>> st (2, x);
@@ -1574,6 +1916,311 @@ int main()
         check (ed.getViewStart() < startBefore - 30 * 20 * spp1, "dragging the marker past the left edge scrolls the view left", (startBefore - ed.getViewStart()) / sr);
         check (ed.getMarker() >= ed.getViewStart() - 1.0 && ed.getMarker() <= ed.getViewStart() + 1200 * spp1, "  marker stays visible", (ed.getMarker() - ed.getViewStart()) / spp1);
         ed.mouseUp (mouse ({ 10.0f, 10.0f }, down, true));
+
+        // ---- the view stops at the start of the audio ----
+        {
+            juce::MouseWheelDetails left;
+            left.deltaX = 1.0f; left.deltaY = 0.0f; left.isReversed = false; left.isSmooth = false; left.isInertial = false;
+            for (int i = 0; i < 40; ++i)
+                ed.mouseWheelMove (mouse ({ 600.0f, 300.0f }, { 600.0f, 300.0f }, false), left);
+            check (ed.getViewStart() >= -8.5 * ed.getSamplesPerPixel(), "scrolling left stops at the start of the audio (px before it)", -ed.getViewStart() / ed.getSamplesPerPixel());
+            juce::MouseWheelDetails out;
+            out.deltaX = 0.0f; out.deltaY = -1.0f; out.isReversed = false; out.isSmooth = false; out.isInertial = false;
+            // zooming out fits the height to the notes on screen
+            {
+                juce::MouseWheelDetails down;
+                down.deltaX = 0.0f; down.deltaY = -1.0f; down.isReversed = false; down.isSmooth = false; down.isInertial = false;
+                const juce::ModifierKeys ctrlShift (juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier);
+                const juce::Point<float> at (600.0f, 300.0f);
+                for (int i = 0; i < 12 && ed.getPixelsPerSemitone() > 14.0f; ++i)
+                    ed.mouseWheelMove (juce::MouseEvent (src, at, ctrlShift, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &ed, &ed, juce::Time::getCurrentTime(), at, juce::Time::getCurrentTime(), 0, false), down);
+                check (ed.getPixelsPerSemitone() <= 14.0f, "test setup: pitch view zoomed far out", ed.getPixelsPerSemitone());
+            }
+            for (int i = 0; i < 6; ++i)
+            {
+                const juce::Point<float> ruler (900.0f, 10.0f);
+                ed.mouseWheelMove (mouse (ruler, ruler, false), out);
+            }
+            check (ed.getViewStart() >= -8.5 * ed.getSamplesPerPixel(), "zooming out stops there too (px before it)", -ed.getViewStart() / ed.getSamplesPerPixel());
+            check (ed.getPixelsPerSemitone() > 30.0f, "zooming out to see more notes fits the height to them (px per semitone)", ed.getPixelsPerSemitone());
+
+            // ---- Space ----
+            eng.startPreview (0.0, 200000.0);
+            check (ed.spaceBar() && ! eng.isPreviewing(), "Space stops a note or preview that is playing", (double) eng.isPreviewing());
+            check (ed.spaceBar() && eng.isPreviewing(), "Space starts playing from the marker when nothing is", (double) eng.isPreviewing());
+            ed.spaceBar();
+            es.isPlaying = [] { return true; };
+            check (! ed.spaceBar() && ! eng.isPreviewing(), "with FL playing and no link, Space is left to FL", (double) eng.isPreviewing());
+            bool hostStarted = false;
+            es.hostLinked = [] { return true; };
+            es.stopHost = [&] { hostStarted = true; };
+            check (ed.spaceBar() && hostStarted, "with the FL link, Space stops FL", (double) hostStarted);
+            es.hostLinked = [] { return false; };
+            es.isPlaying = [] { return false; };
+            es.stopHost = nullptr;
+            ed.setMarker (0.0, false);
+
+            // ---- the view stays where you put it while the sound plays ----
+            {
+                const juce::Point<float> atStart (57.0f, 10.0f); // zoom in around the start of the audio
+                for (int i = 0; i < 60 && 1200.0 * ed.getSamplesPerPixel() > 5.0 * sr; ++i) ed.mouseWheelMove (mouse (atStart, atStart, false), wd);
+                auto tick = [&] { ((juce::Timer&) ed).timerCallback(); };
+                const double viewBefore = ed.getViewStart();
+                const double farAhead = viewBefore + 1200.0 * ed.getSamplesPerPixel() + sr; // past the right edge
+                check (farAhead < 18.0 * sr, "test setup: the playhead is inside the take but off screen (s)", farAhead / sr);
+                eng.startPreview (farAhead, farAhead + sr);
+                tick();
+                check (ed.getViewStart() == viewBefore, "previewing past the edge of the screen does not move the view (samples)", ed.getViewStart() - viewBefore);
+                eng.stopPreview();
+                const juce::int64 hostPos = (juce::int64) farAhead + eng.getTakeStart();
+                es.isPlaying = [] { return true; };
+                es.playheadSample = [hostPos] { return hostPos; };
+                tick();
+                check (ed.getViewStart() == viewBefore, "FL playing past the edge of the screen does not move the view (samples)", ed.getViewStart() - viewBefore);
+                es.isPlaying = [] { return false; };
+                es.playheadSample = [] { return (juce::int64) -1; };
+
+                // ---- a tool's key turns it on, and the same key again goes back to the main tool ----
+                auto tool = [&] { return (double) (int) es.tool; };
+                auto press = [&] (int key) { tick(); ed.keyPressed (juce::KeyPress (key)); }; // tick: the key was let go
+                es.tool = Tool::main;
+                press ('9');
+                check (es.tool == Tool::slide, "pressing 9 picks the Slide tool", tool());
+                ed.keyPressed (juce::KeyPress ('9')); // what Windows sends while the key is held
+                check (es.tool == Tool::slide, "  holding the key down does not flip it back", tool());
+                press ('9');
+                check (es.tool == Tool::main, "  pressing 9 again goes back to Main", tool());
+                press ('8');
+                press ('9');
+                check (es.tool == Tool::slide, "going from one tool straight to another still works", tool());
+                press ('1');
+                press ('1');
+                check (es.tool == Tool::main, "pressing 1 on Main stays on Main", tool());
+                tick();
+            }
+        }
+
+        // ---- comfortable note handling with the main tool ----
+        ed.zoomToFit();
+        ed.selectAll (false);
+        auto reference = eng.getNotes();
+        int widest = 0;
+        for (int i = 0; i < (int) reference.size(); ++i)
+            if (reference[(size_t) i].outEnd - reference[(size_t) i].outStart > reference[(size_t) widest].outEnd - reference[(size_t) widest].outStart) widest = i;
+        ed.refreshFromEngine();
+        // find the note on screen by asking for its position through the editor's own geometry
+        const auto spp = ed.getSamplesPerPixel();
+        const auto& wn = reference[(size_t) widest];
+        const float midX = 56.0f + (float) (((wn.outStart + wn.outEnd) * 0.5 - ed.getViewStart()) / spp);
+        float noteY = -1.0f;
+        for (float y = 30.0f; y < (float) ed.getHeight() - 20.0f; y += 1.0f)
+        {
+            // the first spot whose hover tooltip describes the body of this note
+            const juce::Point<float> p (midX, y);
+            auto ev = mouse (p, p, false);
+            ed.mouseMove (ev);
+            if (ed.getMouseCursor() == juce::MouseCursor (juce::MouseCursor::DraggingHandCursor)) { noteY = y + 3.0f; break; }
+        }
+        check (noteY > 0.0f, "hovering finds the middle of a note", noteY);
+        if (noteY > 0.0f)
+        {
+            auto dragTo = [&] (juce::Point<float> from, std::initializer_list<juce::Point<float>> path)
+            {
+                ed.mouseDown (mouse (from, from, false));
+                for (auto q : path) ed.mouseDrag (mouse (q, from, true));
+            };
+            // sideways wobble while changing pitch must not move the note in time
+            const juce::Point<float> body (midX, noteY);
+            auto shot = [&] (const char* name)
+            {
+                auto img = ed.createComponentSnapshot (ed.getLocalBounds());
+                juce::PNGImageFormat png;
+                auto f = outDir.getChildFile (name);
+                f.deleteFile();
+                juce::FileOutputStream fos (f);
+                png.writeImageToStream (img, fos);
+            };
+            ed.mouseMove (mouse (body, body, false));
+            shot ("ui_note_hover.png");
+            dragTo (body, { body.translated (2.0f, -10.0f), body.translated (9.0f, -30.0f), body.translated (20.0f, -44.0f) });
+            shot ("ui_note_dragging.png");
+            auto afterPitch = ed.getNotes();
+            check (std::abs (afterPitch[(size_t) widest].outStart - reference[(size_t) widest].outStart) < 1.0, "dragging pitch with a shaky hand does not move the note in time (samples)",
+                   std::abs (afterPitch[(size_t) widest].outStart - reference[(size_t) widest].outStart));
+            check (afterPitch[(size_t) widest].pitchOffset != reference[(size_t) widest].pitchOffset, "the pitch changed", afterPitch[(size_t) widest].pitchOffset);
+            check (ed.getDragReadout().isNotEmpty(), "the new note name shows next to the mouse while dragging", (double) ed.getDragReadout().length());
+            ed.mouseUp (mouse (body.translated (20.0f, -44.0f), body, true));
+            check (ed.getDragReadout().isEmpty(), "  and goes away afterwards", (double) ed.getDragReadout().length());
+            ed.undo();
+            ed.refreshFromEngine();
+
+            // a deliberate sideways move still works
+            dragTo (body, { body.translated (30.0f, 0.0f), body.translated (60.0f, 2.0f) });
+            ed.mouseUp (mouse (body.translated (60.0f, 2.0f), body, true));
+            check (ed.getNotes()[(size_t) widest].outStart > reference[(size_t) widest].outStart + 1000.0, "a deliberate sideways drag still moves the note in time", ed.getNotes()[(size_t) widest].outStart - reference[(size_t) widest].outStart);
+            ed.undo();
+            ed.refreshFromEngine();
+
+            // Shift: drag the pitch by cents
+            {
+                auto withShift = [&] (juce::Point<float> p, juce::Point<float> downAt, bool dragged)
+                {
+                    return juce::MouseEvent (src, p, juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::shiftModifier), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                             &ed, &ed, juce::Time::getCurrentTime(), downAt, juce::Time::getCurrentTime(), 1, dragged);
+                };
+                const float startOffset = ed.getNotes()[(size_t) widest].pitchOffset;
+                auto change = [&] { return (double) (ed.getNotes()[(size_t) widest].pitchOffset - startOffset); };
+                ed.mouseDown (withShift (body, body, false));
+                ed.mouseDrag (withShift (body.translated (0.0f, 12.0f), body, true));
+                check (std::abs (change() + 0.12) < 0.001, "Shift-dragging 12 pixels down lowers the note 12 cents (semitones)", change());
+                check (ed.getDragReadout().contains ("cents"), "  and the readout shows cents", (double) ed.getDragReadout().length());
+                ed.mouseDrag (withShift (body.translated (80.0f, 12.0f), body, true));
+                check (std::abs (ed.getNotes()[(size_t) widest].outStart - reference[(size_t) widest].outStart) < 1.0, "  a shaky hand does not move it in time (samples)",
+                       std::abs (ed.getNotes()[(size_t) widest].outStart - reference[(size_t) widest].outStart));
+                ed.mouseUp (withShift (body.translated (80.0f, 12.0f), body, true));
+                ed.undo();
+                ed.refreshFromEngine();
+
+                const float semi = ed.getPixelsPerSemitone();
+                const auto twoDown = body.translated (0.0f, semi * 2.0f);
+                ed.mouseDown (mouse (body, body, false));
+                ed.mouseDrag (mouse (twoDown, body, true));
+                const double coarse = change();
+                check (coarse < -1.0, "test setup: a normal drag moved the note by whole notes", coarse);
+                ed.mouseDrag (withShift (twoDown, body, true));
+                check (std::abs (change() - coarse) < 0.001, "pressing Shift partway through does not make the note jump (semitones)", change() - coarse);
+                ed.mouseDrag (withShift (twoDown.translated (0.0f, 5.0f), body, true));
+                check (std::abs (change() - coarse + 0.05) < 0.001, "  and from there each pixel is a cent (semitones)", change() - coarse);
+                ed.mouseDrag (mouse (twoDown.translated (0.0f, 5.0f), body, true));
+                check (std::abs (change() - coarse + 0.05) < 0.001, "  lifting Shift before the mouse keeps the fine adjustment (semitones)", change() - coarse);
+                ed.mouseUp (mouse (twoDown.translated (0.0f, 5.0f), body, true));
+                ed.undo();
+                ed.refreshFromEngine();
+                check (std::abs (change()) < 1e-6, "  undo puts it back", change());
+            }
+
+            // the strip above a note grabs its vibrato, the strip below its drift
+            float top = noteY;
+            while (top > 25.0f && ed.getNotes().size() > 0)
+            {
+                ed.mouseMove (mouse ({ midX, top }, { midX, top }, false));
+                if (ed.getMouseCursor() != juce::MouseCursor (juce::MouseCursor::DraggingHandCursor)) break;
+                top -= 1.0f;
+            }
+            const juce::Point<float> vib (midX, top - 5.0f);
+            dragTo (vib, { vib.translated (0.0f, 40.0f) });
+            auto afterVib = ed.getNotes()[(size_t) widest];
+            check (afterVib.modScale < 0.7f, "dragging the strip above a note lowers its vibrato", afterVib.modScale);
+            check (afterVib.driftScale == 1.0f && afterVib.pitchOffset == reference[(size_t) widest].pitchOffset, "  and nothing else", afterVib.driftScale);
+            check (ed.getDragReadout().startsWith ("Vibrato"), "  with the value shown next to the mouse", (double) ed.getDragReadout().length());
+            ed.mouseUp (mouse (vib.translated (0.0f, 40.0f), vib, true));
+            ed.undo();
+            ed.refreshFromEngine();
+
+            // right-click menu actions
+            ed.selectAll (false);
+            ed.mouseDown (mouse (body, body, false));
+            ed.mouseUp (mouse (body, body, false));
+            ed.runEditMenuChoice (2, widest, wn.outStart);
+            check (ed.getNotes()[(size_t) widest].modScale == 0.0f, "right-click: flatten vibrato", ed.getNotes()[(size_t) widest].modScale);
+            const size_t countBefore = ed.getNotes().size();
+            ed.runEditMenuChoice (4, widest, (wn.outStart + wn.outEnd) * 0.5);
+            check (ed.getNotes().size() == countBefore + 1, "right-click: split here", (double) ed.getNotes().size());
+            ed.undo();
+            ed.undo();
+            ed.refreshFromEngine();
+            check (ed.getNotes().size() == countBefore && ed.getNotes()[(size_t) widest].modScale == 1.0f, "  and both undo", (double) ed.getNotes().size());
+
+            // ---- the magnet ----
+            const double beat = 60.0 / es.bpm() * sr;
+            auto offGrid = [&] (double s, double grid) { const double r = std::fmod (s, grid); return juce::jmin (r, grid - r); };
+            es.magnet = 6; // 16ths
+            check (juce::String (magnetOptions[6].shortName) == "16ths", "menu entry 6 is 16ths", magnetOptions[6].beats);
+            shot ("ui_magnet_16ths.png");
+            const juce::Point<float> body2 (midX, noteY);
+            dragTo (body2, { body2.translated (20.0f, 0.0f), body2.translated (47.0f, 1.0f) });
+            ed.mouseUp (mouse (body2.translated (47.0f, 1.0f), body2, true));
+            const auto snapped = ed.getNotes()[(size_t) widest];
+            check (offGrid (snapped.outStart, beat / 4.0) < 1.0, "with the 16ths magnet a moved note lands on a 16th (samples off)", offGrid (snapped.outStart, beat / 4.0));
+            ed.undo();
+            ed.refreshFromEngine();
+
+            // the right edge: just inside the note's end
+            const float edgeX = 56.0f + (float) ((wn.outEnd - ed.getViewStart()) / spp) - 2.0f;
+            const juce::Point<float> edge (edgeX, noteY);
+            dragTo (edge, { edge.translated (15.0f, 0.0f), edge.translated (33.0f, 0.0f) });
+            ed.mouseUp (mouse (edge.translated (33.0f, 0.0f), edge, true));
+            check (offGrid (ed.getNotes()[(size_t) widest].outEnd, beat / 4.0) < 1.0, "a stretched edge lands on a 16th too (samples off)", offGrid (ed.getNotes()[(size_t) widest].outEnd, beat / 4.0));
+            ed.undo();
+            ed.refreshFromEngine();
+
+            // Quantize on the magnet's grid
+            ed.selectAll (false);
+            ed.mouseDown (mouse (body2, body2, false));
+            ed.mouseUp (mouse (body2, body2, false));
+            ed.quantizeTimeMacro (ed.currentMagnetBeats(), 1.0f);
+            check (ed.currentMagnetBeats() == 0.25 && offGrid (ed.getNotes()[(size_t) widest].outStart, beat / 4.0) < 1.0, "Quantize with the magnet's grid lands on a 16th (samples off)", offGrid (ed.getNotes()[(size_t) widest].outStart, beat / 4.0));
+            ed.undo();
+            ed.refreshFromEngine();
+
+            // Alt turns it off for one move
+            const juce::Point<float> from3 (midX, noteY);
+            const juce::ModifierKeys altLeft (juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::altModifier);
+            auto altMouse = [&] (juce::Point<float> p, juce::Point<float> at, bool dragged)
+            { return juce::MouseEvent (src, p, altLeft, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &ed, &ed, juce::Time::getCurrentTime(), at, juce::Time::getCurrentTime(), 1, dragged); };
+            ed.mouseDown (altMouse (from3, from3, false));
+            ed.mouseDrag (altMouse (from3.translated (47.0f, 0.0f), from3, true));
+            ed.mouseUp (altMouse (from3.translated (47.0f, 0.0f), from3, true));
+            check (offGrid (ed.getNotes()[(size_t) widest].outStart, beat / 4.0) > 5.0 || std::abs (ed.getNotes()[(size_t) widest].outStart - (wn.outStart + 47.0 * spp)) < 2.0,
+                   "holding Alt ignores the magnet (samples moved)", ed.getNotes()[(size_t) widest].outStart - wn.outStart);
+            ed.undo();
+            ed.refreshFromEngine();
+            es.magnet = 0;
+
+            // ---- pulling the pitch line: only this part of the note moves ----
+            es.tool = Tool::slide;
+            const float px = ed.getPixelsPerSemitone();
+            const juce::Point<float> grab (midX, noteY);
+            ed.mouseMove (mouse (grab, grab, false));
+            dragTo (grab, { grab.translated (1.0f, px), grab.translated (0.0f, px * 3.0f) });
+            shot ("ui_slide_pull.png");
+            ed.mouseUp (mouse (grab.translated (0.0f, px * 3.0f), grab, true));
+            auto pulled = ed.getNotes()[(size_t) widest];
+            const auto peak = std::min_element (pulled.bend.begin(), pulled.bend.end());
+            check (! pulled.bend.empty() && std::abs (*peak + 3.0f) < 0.05f, "Slide tool pulls the line by the distance dragged (semitones)", pulled.bend.empty() ? 0.0 : *peak);
+            check (pulled.bend.front() == 0.0f && pulled.bend.back() == 0.0f, "  and leaves the rest of the note alone", pulled.bend.empty() ? 1.0 : pulled.bend.back());
+            check (pulled.pitchOffset == wn.pitchOffset, "  without moving the note", pulled.pitchOffset);
+            ed.mouseDoubleClick (mouse (grab, grab, false));
+            check (ed.getNotes()[(size_t) widest].bend.empty(), "double-click clears the slide shape", (double) ed.getNotes()[(size_t) widest].bend.size());
+            ed.undo();
+            ed.undo();
+            ed.refreshFromEngine();
+            check (ed.getNotes()[(size_t) widest].bend.empty(), "undo restores the note", (double) ed.getNotes()[(size_t) widest].bend.size());
+
+            // main tool: a slide sticking out of its note can be grabbed directly
+            es.tool = Tool::main;
+            ed.selectAll (false);
+            ed.mouseDown (mouse (grab, grab, false));
+            ed.mouseUp (mouse (grab, grab, false));
+            check (ed.selectedIndices().size() == 1 && ed.selectedIndices()[0] == widest, "clicking selects just that note", (double) ed.selectedIndices().size());
+            ed.applyToSelection ([&] (Note& n) { n.bend.assign ((size_t) (n.endFrame - n.startFrame), 3.0f); });
+            ed.refreshFromEngine();
+            float lineY = -1.0f;
+            for (float y = noteY - px * 4.5f; y < noteY - px * 1.5f; y += 1.0f)
+            {
+                ed.mouseMove (mouse ({ midX, y }, { midX, y }, false));
+                if (ed.getMouseCursor() == juce::MouseCursor (juce::MouseCursor::UpDownResizeCursor)) { lineY = y + 3.0f; break; }
+            }
+            check (lineY > 0.0f, "with the Main tool, hovering a line outside its note finds it", lineY);
+            if (lineY > 0.0f)
+            {
+                const juce::Point<float> ln (midX, lineY);
+                dragTo (ln, { ln.translated (0.0f, px * 2.0f) });
+                ed.mouseUp (mouse (ln.translated (0.0f, px * 2.0f), ln, true));
+                const auto n2 = ed.getNotes()[(size_t) widest];
+                check (*std::min_element (n2.bend.begin(), n2.bend.end()) < 1.1f && n2.bend.front() == 3.0f, "  and dragging it reshapes just that part", *std::min_element (n2.bend.begin(), n2.bend.end()));
+            }
+        }
     }
 
     std::printf ("== CPU meter with FL-style tiny slices, in real time\n");
@@ -1703,6 +2350,100 @@ int main()
             check (10 * std::log10 (s / juce::jmax (e, 1e-20)) > 60.0, "moving the playhead back while playing is followed (SNR dB)", 10 * std::log10 (s / juce::jmax (e, 1e-20)));
         }
         host->setPlayHead (nullptr);
+
+        // ---- NoteForge only takes over where FL really plays this recording ----
+        {
+            std::vector<RealNote> longSong;
+            for (int i = 0; i < 8; ++i) longSong.push_back ({ 0.15 + i * 1.1, 0.9, 57.0f + (float) (i * 3 % 7), false, 0, 1 });
+            const auto clip = synthRealVoice (sr, longSong, 9.2, 11);
+            auto fl = std::make_unique<NoteForgeProcessor>();
+            fl->setPlayConfigDetails (2, 2, sr, 512);
+            fl->prepareToPlay (sr, 512);
+            FakePlayHead head;
+            fl->setPlayHead (&head);
+            const juce::int64 at = (juce::int64) (5 * sr), end = at + (juce::int64) clip.size();
+            juce::MidiBuffer mm;
+            // FL plays song positions [from, to), with the clip's first sample at song position clipAt (-1 = muted)
+            auto play = [&] (juce::int64 from, juce::int64 to, juce::int64 clipAt, std::vector<float>* out, std::function<void (juce::int64)> each = nullptr)
+            {
+                head.playing = true;
+                for (juce::int64 p = from; p + 512 <= to; p += 512)
+                {
+                    head.pos = p;
+                    juce::AudioBuffer<float> b (2, 512);
+                    b.clear();
+                    if (clipAt >= 0)
+                        for (int i = 0; i < 512; ++i)
+                        {
+                            const auto k = p + i - clipAt;
+                            if (k >= 0 && k < (juce::int64) clip.size())
+                                for (int ch = 0; ch < 2; ++ch) b.setSample (ch, i, clip[(size_t) k]);
+                        }
+                    fl->processBlock (b, mm);
+                    if (out) out->insert (out->end(), b.getReadPointer (0), b.getReadPointer (0) + 512);
+                    if (each) each (p);
+                }
+            };
+            auto stop = [&]
+            {
+                head.playing = false;
+                juce::AudioBuffer<float> b (2, 512);
+                b.clear();
+                fl->processBlock (b, mm);
+            };
+            auto snr = [] (const std::vector<float>& got, const std::vector<float>& want, size_t from, size_t to)
+            {
+                double sig = 0, err = 0;
+                for (size_t i = from; i < juce::jmin (to, got.size(), want.size()); ++i) { sig += want[i] * want[i]; err += (want[i] - got[i]) * (want[i] - got[i]); }
+                return 10 * std::log10 (sig / juce::jmax (err, 1e-20));
+            };
+
+            fl->engine.armTransfer (sr, 2);
+            play (at, end, at, nullptr);
+            stop();
+            check (fl->engine.waitUntilIdle (30000) && fl->engine.hasTake() && fl->engine.getTakeStart() == at, "the recording is placed where it played (samples)", (double) fl->engine.getTakeStart());
+            auto edited = fl->engine.getNotes();
+            for (auto& n : edited) n.pitchOffset += 2.0f;
+            fl->engine.setNotes (edited);
+            check (fl->engine.waitUntilIdle (30000), "the pitch edit is rendered", 1.0);
+            const auto rendered = fl->engine.getRenderedCopy()[0];
+
+            std::vector<float> out;
+            play (at, end, at, &out);
+            stop();
+            check (snr (out, rendered, 0, rendered.size()) > 60.0 && fl->engine.isReplacingInput(), "with the clip in place you hear the edited vocal (SNR dB)", snr (out, rendered, 0, rendered.size()));
+
+            out.clear();
+            play (at, end, -1, &out);
+            stop();
+            double leftover = 0;
+            for (size_t i = (size_t) (0.5 * sr); i < out.size(); ++i) leftover = juce::jmax (leftover, (double) std::abs (out[i]));
+            check (leftover == 0.0 && ! fl->engine.isReplacingInput(), "with the clip muted NoteForge makes no sound of its own (peak)", leftover);
+
+            out.clear();
+            play (at, end, at, &out);
+            stop();
+            check (fl->engine.isReplacingInput() && snr (out, rendered, (size_t) (1.0 * sr), rendered.size()) > 60.0, "unmuting brings the edited vocal back (SNR dB)", snr (out, rendered, (size_t) (1.0 * sr), rendered.size()));
+
+            const juce::int64 moved = at + (juce::int64) (0.75 * sr);
+            out.clear();
+            play (at, end, moved, &out, [&] (juce::int64 p)
+            {
+                if (p > at + (juce::int64) sr && ! fl->engine.wantsSync() && fl->engine.getTakeStart() == at)
+                    for (int w = 0; w < 200 && ! fl->engine.wantsSync(); ++w) juce::Thread::sleep (10);
+            });
+            double early = 0;
+            for (size_t i = (size_t) (0.25 * sr); i < (size_t) (0.7 * sr); ++i) early = juce::jmax (early, (double) std::abs (out[i]));
+            check (early == 0.0, "after moving the clip later, nothing plays at the old spot (peak)", early);
+            for (int w = 0; w < 1000 && fl->engine.getTakeStart() == at; ++w) juce::Thread::sleep (10);
+            stop();
+            check (std::abs (fl->engine.getTakeStart() - moved) < 64, "NoteForge finds the moved clip by itself (samples off)", (double) (fl->engine.getTakeStart() - moved));
+            out.clear();
+            play (moved, moved + (juce::int64) clip.size(), moved, &out);
+            stop();
+            check (fl->engine.isReplacingInput() && snr (out, rendered, (size_t) (1.0 * sr), rendered.size()) > 30.0, "  and the edited vocal plays at the new spot (SNR dB)", snr (out, rendered, (size_t) (1.0 * sr), rendered.size()));
+            fl->setPlayHead (nullptr);
+        }
     }
     std::printf ("== the audio callback never allocates memory (crackle guard)\n");
     {

@@ -20,10 +20,17 @@ float Analysis::midiAtFrame (double frame) const
 }
 
 // ---------------------------------------------------------------- TimeMap
+bool isCutApart (const Note& left, const Note& right, int hop)
+{
+    const double inGap = right.inStart (hop) - left.inEnd (hop), outGap = right.outStart - left.outEnd;
+    return inGap >= 0.0 && inGap <= 4.0 * hop && outGap >= inGap + 2.0 * hop;
+}
+
 void TimeMap::build (const std::vector<Note>& notes, int hop, int numSamples)
 {
     in.clear();
     out.clear();
+    holds.clear();
     auto push = [this] (double i, double o)
     {
         if (! in.empty())
@@ -37,8 +44,18 @@ void TimeMap::build (const std::vector<Note>& notes, int hop, int numSamples)
         out.push_back (o);
     };
     push (0.0, 0.0);
-    for (auto& n : notes)
+    for (size_t i = 0; i < notes.size(); ++i)
     {
+        const auto& n = notes[i];
+        if (i > 0 && isCutApart (notes[i - 1], n, hop))
+        {
+            // whatever little audio lay between them keeps its speed, split around the silence
+            const auto& p = notes[i - 1];
+            const double half = (n.inStart (hop) - p.inEnd (hop)) * 0.5;
+            push (p.inEnd (hop) + half, p.outEnd + half);
+            push (p.inEnd (hop) + half, n.outStart - half);
+            holds.push_back ({ p.outEnd + half, n.outStart - half });
+        }
         push (n.inStart (hop), n.outStart);
         push (n.inEnd (hop), n.outEnd);
     }
@@ -66,6 +83,22 @@ static double mapPiecewise (const std::vector<double>& from, const std::vector<d
 
 double TimeMap::toOutput (double s) const { return mapPiecewise (in, out, s); }
 double TimeMap::toInput (double s) const { return mapPiecewise (out, in, s); }
+
+double TimeMap::holdEndAt (double s) const
+{
+    for (auto& h : holds)
+        if (s >= h.first && s < h.second)
+            return h.second;
+    return -1.0;
+}
+
+bool TimeMap::overlapsHold (double a, double b) const
+{
+    for (auto& h : holds)
+        if (a < h.second && b > h.first)
+            return true;
+    return false;
+}
 
 // ---------------------------------------------------------------- pitch decomposition
 float computeCenter (const Analysis& a, int s, int e)
@@ -114,7 +147,9 @@ float editedPitch (const Analysis& a, const Note& n, const std::vector<float>& s
         return 0.0f;
     const float p = a.midi[(size_t) frame];
     const float lp = slow[(size_t) (frame - n.startFrame)];
-    return n.center() + n.driftScale * (lp - n.origCenter) + n.modScale * (p - lp);
+    const size_t i = (size_t) (frame - n.startFrame);
+    const float bend = i < n.bend.size() ? n.bend[i] : 0.0f;
+    return n.center() + n.driftScale * (lp - n.origCenter) + n.modScale * (p - lp) + bend;
 }
 
 RenderCurves buildCurves (const Analysis& a, const std::vector<Note>& notes)
@@ -168,6 +203,8 @@ RenderCurves buildCurves (const Analysis& a, const std::vector<Note>& notes)
         const int L = owner[(size_t) b - 1], R = owner[(size_t) b];
         if (L == R)
             continue;
+        if (L >= 0 && R >= 0 && isCutApart (notes[(size_t) L], notes[(size_t) R], a.hop))
+            continue; // cut apart: each note keeps its own pitch right up to its edge
         for (int k = std::max (0, b - fade); k < std::min (nf, b + fade); ++k)
         {
             const float t = (float) (k - (b - fade) + 0.5f) / (float) (2 * fade);
@@ -276,6 +313,24 @@ void stretchNoteEdge (std::vector<Note>& notes, const std::vector<Note>& init, i
     }
 }
 
+bool canCutBetween (const Note& left, const Note& right, int hop)
+{
+    return touching (left, right, hop);
+}
+
+bool cutBetweenNotes (std::vector<Note>& notes, int idx, const Analysis& a)
+{
+    if (idx < 0 || idx + 1 >= (int) notes.size() || ! canCutBetween (notes[(size_t) idx], notes[(size_t) idx + 1], a.hop))
+        return false;
+    auto& left = notes[(size_t) idx];
+    const double room = (left.outEnd - left.outStart) - minNoteSamples (a);
+    const double gap = std::min (0.06 * a.sampleRate, room);
+    if (gap < 3.0 * a.hop)
+        return false;
+    left.outEnd -= gap;
+    return true;
+}
+
 bool splitNote (std::vector<Note>& notes, int idx, int frame, const Analysis& a)
 {
     if (idx < 0 || idx >= (int) notes.size())
@@ -295,6 +350,11 @@ bool splitNote (std::vector<Note>& notes, int idx, int frame, const Analysis& a)
     left.origCenter = computeCenter (a, left.startFrame, left.endFrame);
     right.origCenter = computeCenter (a, right.startFrame, right.endFrame);
     left.selected = right.selected = true;
+    if (! n.bend.empty())
+    {
+        left.bend.assign (n.bend.begin(), n.bend.begin() + (frame - n.startFrame));
+        right.bend.assign (n.bend.begin() + (frame - n.startFrame), n.bend.end());
+    }
 
     notes[(size_t) idx] = left;
     notes.insert (notes.begin() + idx + 1, right);
@@ -310,6 +370,13 @@ bool mergeWithNext (std::vector<Note>& notes, int idx, const Analysis& a)
     if (l.endFrame != r.startFrame)
         return false;
     const float displayed = l.center();
+    if (! l.bend.empty() || ! r.bend.empty())
+    {
+        std::vector<float> joined ((size_t) (r.endFrame - l.startFrame), 0.0f);
+        std::copy (l.bend.begin(), l.bend.end(), joined.begin());
+        std::copy (r.bend.begin(), r.bend.end(), joined.begin() + (l.endFrame - l.startFrame));
+        l.bend = std::move (joined);
+    }
     l.endFrame = r.endFrame;
     l.outEnd = r.outEnd;
     l.origCenter = computeCenter (a, l.startFrame, l.endFrame);
@@ -353,8 +420,22 @@ void quantizeTime (std::vector<Note>& notes, double grid, double gridOffset, flo
     }
 }
 
+void pullPitchLine (Note& n, const Note& before, double frame, double radiusFrames, float semitones)
+{
+    const int len = std::max (0, n.endFrame - n.startFrame);
+    n.bend.assign ((size_t) len, 0.0f);
+    for (int i = 0; i < len; ++i)
+    {
+        const float base = (size_t) i < before.bend.size() ? before.bend[(size_t) i] : 0.0f;
+        const double u = std::abs ((double) (n.startFrame + i) - frame) / std::max (1.0, radiusFrames);
+        const float w = u < 1.0 ? (float) (0.5 * (1.0 + std::cos (3.14159265358979323846 * u))) : 0.0f;
+        n.bend[(size_t) i] = std::clamp (base + semitones * w, -24.0f, 24.0f);
+    }
+}
+
 void resetNote (Note& n)
 {
+    n.bend.clear();
     n.pitchOffset = 0.0f;
     n.modScale = 1.0f;
     n.driftScale = 1.0f;

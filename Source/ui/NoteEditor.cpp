@@ -84,6 +84,107 @@ int NoteEditor::hitNote (juce::Point<float> p, bool& nearLeft, bool& nearRight) 
     return -1;
 }
 
+int NoteEditor::closestLineFrame (const Note& n, juce::Point<float> p, float searchPx, float& distancePx) const
+{
+    distancePx = 1.0e9f;
+    if (analysis == nullptr || n.endFrame <= n.startFrame)
+        return -1;
+    const auto& a = *analysis;
+    const auto slow = slowPitch (a, n);
+    const double framesPerSample = (double) (n.endFrame - n.startFrame) / juce::jmax (1.0, n.outEnd - n.outStart);
+    const int k0 = juce::jmax (n.startFrame, (int) std::floor (n.startFrame + (sampleForX (p.x - searchPx) - n.outStart) * framesPerSample));
+    const int k1 = juce::jmin (n.endFrame - 1, (int) std::ceil (n.startFrame + (sampleForX (p.x + searchPx) - n.outStart) * framesPerSample));
+    int best = -1;
+    for (int k = k0; k <= k1; ++k)
+    {
+        const float pitch = editedPitch (a, n, slow, k);
+        if (pitch <= 0.0f)
+            continue;
+        const float d = juce::Point<float> (xForSample (noteFrameToOut (n, k)), yForMidi (pitch)).getDistanceFrom (p);
+        if (d < distancePx) { distancePx = d; best = k; }
+    }
+    return best;
+}
+
+double NoteEditor::slideRadiusFrames (const juce::ModifierKeys& mods) const
+{
+    const double ms = mods.isShiftDown() ? 35.0 : mods.isCommandDown() ? 250.0 : 90.0;
+    return analysis ? ms * 0.001 * analysis->sampleRate / analysis->hop : 15.0;
+}
+
+double NoteEditor::snapToMagnet (double takeSample, const juce::ModifierKeys& mods) const
+{
+    if (mods.isAltDown()) // like FL Studio: Alt turns the magnet off for this move
+        return takeSample;
+    const double rate = sr();
+    const double secPerBeat = 60.0 / juce::jmax (1.0, state.bpm());
+    const double beats = state.magnetBeats (secPerBeat * rate / samplesPerPx);
+    if (beats <= 0.0)
+        return takeSample;
+    const double grid = beats * secPerBeat * rate, origin = (double) engine.getTakeStart();
+    return std::round ((takeSample + origin) / grid) * grid - origin;
+}
+
+NoteEditor::Zone NoteEditor::zoneAt (juce::Point<float> p, int& noteIndex, int* lineFrame) const
+{
+    if (state.tool == Tool::slide)
+    {
+        // anywhere above or below a note works: the point of its line nearest the mouse, or else straight above/below it
+        noteIndex = -1;
+        if (analysis == nullptr || ! gridArea().toFloat().contains (p))
+            return Zone::none;
+        const double s = sampleForX (p.x);
+        for (int i = 0; i < (int) notes.size(); ++i)
+        {
+            const auto& n = notes[(size_t) i];
+            if (s < n.outStart || s >= n.outEnd)
+                continue;
+            noteIndex = i;
+            float d = 0.0f;
+            int k = closestLineFrame (n, p, 10.0f, d);
+            if (k < 0 || d > 12.0f)
+                k = juce::jlimit (n.startFrame, n.endFrame - 1,
+                                  (int) std::lround (n.startFrame + (s - n.outStart) / juce::jmax (1.0, n.outEnd - n.outStart) * (n.endFrame - n.startFrame)));
+            if (lineFrame != nullptr) *lineFrame = k;
+            return Zone::line;
+        }
+        return Zone::none;
+    }
+
+    bool left = false, right = false;
+    noteIndex = hitNote (p, left, right);
+    if (noteIndex >= 0)
+        return left ? Zone::edgeLeft : right ? Zone::edgeRight : Zone::body;
+    if (state.tool != Tool::main || analysis == nullptr)
+        return Zone::none;
+    // with the main tool, the strips just above and below a note reach its vibrato and drift
+    for (int i = (int) notes.size() - 1; i >= 0; --i)
+    {
+        const auto b = noteBounds (notes[(size_t) i]);
+        if (b.getWidth() < 16.0f || p.x < b.getX() || p.x >= b.getRight())
+            continue;
+        if (p.y < b.getY() && p.y >= b.getY() - zoneHeight) { noteIndex = i; return Zone::vibrato; }
+        if (p.y >= b.getBottom() && p.y < b.getBottom() + zoneHeight) { noteIndex = i; return Zone::drift; }
+    }
+    // a slide sticking out of its note: grab the line itself
+    for (int i = (int) notes.size() - 1; i >= 0; --i)
+    {
+        const auto& n = notes[(size_t) i];
+        const double s = sampleForX (p.x);
+        if (s < n.outStart - 6.0 * samplesPerPx || s > n.outEnd + 6.0 * samplesPerPx)
+            continue;
+        float d = 0.0f;
+        const int k = closestLineFrame (n, p, 6.0f, d);
+        if (k >= 0 && d <= 6.0f)
+        {
+            noteIndex = i;
+            if (lineFrame != nullptr) *lineFrame = k;
+            return Zone::line;
+        }
+    }
+    return Zone::none;
+}
+
 // ============================================================ model sync
 void NoteEditor::refreshFromEngine()
 {
@@ -207,6 +308,7 @@ void NoteEditor::paint (juce::Graphics& g)
         g.reduceClipRegion (area);
         paintGrid (g, area);
         if (showSpectrum) paintSpectrum (g, area);
+        paintTimeGrid (g, area);
         paintNotes (g, area);
         paintOverlay (g, area);
     }
@@ -227,8 +329,11 @@ void NoteEditor::paintGrid (juce::Graphics& g, juce::Rectangle<int> area)
         g.setColour (((m % 12) + 12) % 12 == 0 ? theme::barLine : theme::gridLine.withAlpha (0.6f));
         g.drawHorizontalLine ((int) y1, (float) area.getX(), (float) area.getRight());
     }
+}
 
-    // beat / bar lines on the host timeline
+// Beat and bar lines on the host timeline, plus the magnet's subdivisions. Drawn over the spectrum so they stay visible.
+void NoteEditor::paintTimeGrid (juce::Graphics& g, juce::Rectangle<int> area)
+{
     const double rate = sr();
     const double secPerBeat = 60.0 / juce::jmax (1.0, state.bpm());
     const int bpb = juce::jmax (1, state.beatsPerBar());
@@ -242,8 +347,21 @@ void NoteEditor::paintGrid (juce::Graphics& g, juce::Rectangle<int> area)
         if (b % beatStep != 0) continue;
         const double s = (double) b * secPerBeat * rate - (double) engine.getTakeStart();
         const float x = xForSample (s);
-        g.setColour (b % bpb == 0 ? theme::barLine : theme::gridLine);
+        g.setColour (juce::Colours::white.withAlpha (b % bpb == 0 ? 0.42f : 0.26f));
         g.drawVerticalLine ((int) x, (float) area.getY(), (float) area.getBottom());
+    }
+
+    const double grid = state.magnetBeats (pxPerBeat);
+    if (grid > 0.0 && grid < 1.0 && grid * pxPerBeat >= 4.0)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.15f));
+        for (long long k = (long long) std::floor (t0 / (secPerBeat * grid)); k <= (long long) std::ceil (t1 / (secPerBeat * grid)); ++k)
+        {
+            const double beat = (double) k * grid;
+            if (std::abs (beat - std::round (beat)) < 1.0e-6)
+                continue; // already drawn as a beat line
+            g.drawVerticalLine ((int) xForSample (beat * secPerBeat * rate - (double) engine.getTakeStart()), (float) area.getY(), (float) area.getBottom());
+        }
     }
 }
 
@@ -260,7 +378,9 @@ void NoteEditor::paintSpectrum (juce::Graphics& g, juce::Rectangle<int> area)
 
     const float dx0 = xForSample (c0 * specHop - specHop * 0.5), dx1 = xForSample (c1 * specHop - specHop * 0.5);
     const float dy0 = yForMidi ((float) (specMax - r0 / rps)), dy1 = yForMidi ((float) (specMax - r1 / rps));
-    g.setOpacity (0.8f);
+    // close up the harmonics are useful; zoomed out they are just noise behind the notes
+    const double zoomedOut = juce::jlimit (0.0, 1.0, std::log (samplesPerPx / 60.0) / std::log (220.0 / 60.0));
+    g.setOpacity ((float) (0.8 - 0.55 * zoomedOut));
     g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
     g.drawImage (spectrum, (int) dx0, (int) dy0, (int) std::ceil (dx1 - dx0), (int) std::ceil (dy1 - dy0),
                  c0, r0, c1 - c0, r1 - r0);
@@ -273,7 +393,7 @@ void NoteEditor::paintNotes (juce::Graphics& g, juce::Rectangle<int> area)
         return;
     const auto& a = *analysis;
     const float visL = (float) area.getX() - 4.0f, visR = (float) area.getRight() + 4.0f;
-    const bool showRaw = drag == Drag::param || drag == Drag::move || drag == Drag::pitchOnly;
+    const bool showRaw = drag == Drag::param || drag == Drag::move || drag == Drag::pitchOnly || drag == Drag::bend;
 
     // voiced pitch that is not part of any note
     {
@@ -391,7 +511,7 @@ void NoteEditor::paintNotes (juce::Graphics& g, juce::Rectangle<int> area)
             g.drawVerticalLine ((int) x0, cy - pxPerSemi * 0.9f, cy + pxPerSemi * 0.9f);
         }
 
-        if (pxPerSemi >= 10.0f && x1 - x0 > 34.0f)
+        if (pxPerSemi >= 10.0f && x1 - x0 > 34.0f && ! (i == hoverNote && state.tool == Tool::main && x1 - x0 < 140.0f))
         {
             g.setFont (labelFont);
             g.setColour ((n.selected ? theme::blobSel : theme::text).withAlpha (0.85f));
@@ -485,6 +605,87 @@ void NoteEditor::paintOverlay (juce::Graphics& g, juce::Rectangle<int> area)
         g.drawRect (rubberBand, 1.0f);
     }
 
+    // the part of the pitch line that will move, and the point being held
+    if (analysis != nullptr && (drag == Drag::bend || (drag == Drag::none && hoverZone == Zone::line)))
+    {
+        const int idx = drag == Drag::bend ? dragNote : hoverNote;
+        if (juce::isPositiveAndBelow (idx, (int) notes.size()))
+        {
+            const auto& n = notes[(size_t) idx];
+            const double f0 = drag == Drag::bend ? bendFrame : (double) hoverLineFrame;
+            const double radius = slideRadiusFrames (juce::ModifierKeys::currentModifiers);
+            const auto slow = slowPitch (*analysis, n);
+            juce::Path line;
+            bool open = false, haveDot = false;
+            juce::Point<float> dot;
+            double dotDist = 1.0e9;
+            for (int k = juce::jmax (n.startFrame, (int) std::ceil (f0 - radius)); k <= juce::jmin (n.endFrame - 1, (int) std::floor (f0 + radius)); ++k)
+            {
+                const float p = editedPitch (*analysis, n, slow, k);
+                if (p <= 0.0f) { open = false; continue; }
+                const juce::Point<float> q (xForSample (noteFrameToOut (n, k)), yForMidi (p));
+                if (! open) line.startNewSubPath (q); else line.lineTo (q);
+                open = true;
+                if (std::abs (k - f0) < dotDist) { dotDist = std::abs (k - f0); dot = q; haveDot = true; }
+            }
+            g.setColour (theme::accent);
+            g.strokePath (line, juce::PathStrokeType (2.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            if (haveDot)
+            {
+                g.fillEllipse (juce::Rectangle<float> (10.0f, 10.0f).withCentre (dot));
+                g.setColour (juce::Colours::black);
+                g.drawEllipse (juce::Rectangle<float> (10.0f, 10.0f).withCentre (dot), 1.0f);
+            }
+        }
+    }
+
+    // while dragging pitch: the row the note will land on
+    if ((drag == Drag::move || drag == Drag::pitchOnly) && pitchEngaged && juce::isPositiveAndBelow (dragNote, (int) notes.size()))
+    {
+        const float y = yForMidi (notes[(size_t) dragNote].center());
+        g.setColour (theme::accent.withAlpha (0.13f));
+        g.fillRect (juce::Rectangle<float> ((float) area.getX(), y - pxPerSemi * 0.5f, (float) area.getWidth(), pxPerSemi));
+    }
+
+    // main tool: show what can be grabbed around the note under the mouse
+    if (state.tool == Tool::main && drag == Drag::none && juce::isPositiveAndBelow (hoverNote, (int) notes.size()))
+    {
+        const auto b = noteBounds (notes[(size_t) hoverNote]);
+        if (b.getWidth() >= 16.0f)
+        {
+            const bool wide = b.getWidth() > 64.0f;
+            const float w = wide ? 56.0f : 16.0f;
+            const float x = wide ? b.getRight() - w - 8.0f : b.getCentreX() - w * 0.5f;
+            auto pill = [&] (float y, const juce::String& text, bool active)
+            {
+                const juce::Rectangle<float> r (x, y, w, 12.0f);
+                g.setColour (active ? theme::accent : theme::panel.withAlpha (0.85f));
+                g.fillRoundedRectangle (r, 4.0f);
+                g.setColour (active ? juce::Colours::black : theme::text);
+                g.setFont (juce::FontOptions (10.0f));
+                g.drawText (text, r, juce::Justification::centred, false);
+            };
+            pill (b.getY() - 13.0f, wide ? "Vibrato" : "~", hoverZone == Zone::vibrato);
+            pill (b.getBottom() + 1.0f, wide ? "Drift" : "/", hoverZone == Zone::drift);
+        }
+    }
+
+    // the value being changed, right next to the mouse
+    if (dragReadout.isNotEmpty())
+    {
+        const juce::Font f (juce::FontOptions (12.5f, juce::Font::bold));
+        const float w = juce::GlyphArrangement::getStringWidth (f, dragReadout) + 16.0f;
+        auto r = juce::Rectangle<float> (lastMouse.x + 16.0f, lastMouse.y - 28.0f, w, 20.0f);
+        r = r.constrainedWithin (area.toFloat());
+        g.setColour (theme::panel.withAlpha (0.94f));
+        g.fillRoundedRectangle (r, 5.0f);
+        g.setColour (theme::accent);
+        g.drawRoundedRectangle (r, 5.0f, 1.0f);
+        g.setColour (theme::text);
+        g.setFont (f);
+        g.drawText (dragReadout, r, juce::Justification::centred, false);
+    }
+
     if (state.tool == Tool::split && hoverNote >= 0)
     {
         const auto mp = getMouseXYRelative().toFloat();
@@ -521,9 +722,28 @@ void NoteEditor::paintRuler (juce::Graphics& g)
         if (bar < 0 || bar % barStep != 0) continue;
         const float x = xForSample ((double) bar * secPerBar * rate - (double) engine.getTakeStart());
         g.setColour (theme::textDim);
-        g.drawVerticalLine ((int) x, (float) rulerH - 9.0f, (float) rulerH);
+        g.drawVerticalLine ((int) x, (float) rulerH - 14.0f, (float) rulerH);
         g.setColour (theme::text);
         g.drawText (juce::String (bar + 1), (int) x + 3, 2, 40, rulerH - 6, juce::Justification::left);
+    }
+
+    // small ridges between the bar numbers: beats, and the magnet's subdivisions (16ths when it is off)
+    {
+        const double pxPerBeat = secPerBeat * rate / samplesPerPx;
+        const double magnet = state.magnetBeats (pxPerBeat);
+        const double sub = magnet > 0.0 && magnet < 1.0 ? magnet : 0.25;
+        const double origin = (double) engine.getTakeStart();
+        const double tickBeats = sub * pxPerBeat >= 5.0 ? sub : pxPerBeat >= 5.0 ? 1.0 : 0.0;
+        if (tickBeats > 0.0)
+            for (long long k = (long long) std::floor (t0 / (secPerBeat * tickBeats)); k <= (long long) std::ceil (t1 / (secPerBeat * tickBeats)); ++k)
+            {
+                const double beat = (double) k * tickBeats;
+                const bool wholeBeat = std::abs (beat - std::round (beat)) < 1.0e-6;
+                if (beat < 0.0 || (wholeBeat && (long long) std::llround (beat) % bpb == 0))
+                    continue; // bars already have their own line
+                g.setColour (theme::textDim.withAlpha (wholeBeat ? 0.9f : 0.55f));
+                g.drawVerticalLine ((int) xForSample (beat * secPerBeat * rate - origin), (float) rulerH - (wholeBeat ? 10.0f : 7.0f), (float) rulerH);
+            }
     }
 
     // take extent
@@ -602,7 +822,10 @@ void NoteEditor::updateScrollBars()
     const auto g = gridArea();
     const double total = analysis ? (double) analysis->numSamples : 44100.0 * 8.0;
     const double visible = g.getWidth() * samplesPerPx;
-    hScroll.setRangeLimits (juce::jmin (0.0, viewStart), juce::jmax (total, viewStart + visible), juce::dontSendNotification);
+    // the view stops at the start of the audio (a few pixels of room so the marker tab at 0 is not cut in half)
+    const double leftLimit = -8.0 * samplesPerPx;
+    viewStart = juce::jmax (viewStart, leftLimit);
+    hScroll.setRangeLimits (leftLimit, juce::jmax (total, viewStart + visible), juce::dontSendNotification);
     hScroll.setCurrentRange (viewStart, visible, juce::dontSendNotification);
     const double visSemis = g.getHeight() / (double) pxPerSemi;
     vScroll.setRangeLimits (0.0, maxMidi - minMidi, juce::dontSendNotification);
@@ -625,10 +848,19 @@ void NoteEditor::audition (const Note& n)
 
 void NoteEditor::mouseMove (const juce::MouseEvent& e)
 {
-    bool l, r;
-    const int h = hitNote (e.position, l, r);
-    if (h != hoverNote || state.tool == Tool::split) { hoverNote = h; repaint(); }
-    if (h >= 0 && (l || r) && (state.tool == Tool::main || state.tool == Tool::time))
+    int h = -1, lineFrame = -1;
+    const Zone zone = zoneAt (e.position, h, &lineFrame);
+    const bool l = zone == Zone::edgeLeft, r = zone == Zone::edgeRight;
+    if (h != hoverNote || zone != hoverZone || lineFrame != hoverLineFrame || state.tool == Tool::split)
+    {
+        hoverNote = h;
+        hoverZone = zone;
+        hoverLineFrame = lineFrame;
+        repaint();
+    }
+    if (zone == Zone::vibrato || zone == Zone::drift || zone == Zone::line)
+        setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+    else if (h >= 0 && (l || r) && (state.tool == Tool::main || state.tool == Tool::time))
         setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
     else if (h >= 0 && state.tool == Tool::split)
         setMouseCursor (juce::MouseCursor::IBeamCursor);
@@ -640,13 +872,124 @@ void NoteEditor::mouseMove (const juce::MouseEvent& e)
         setMouseCursor (juce::MouseCursor::NormalCursor);
 }
 
+void NoteEditor::mouseExit (const juce::MouseEvent&)
+{
+    if (hoverNote >= 0 || hoverZone != Zone::none)
+    {
+        hoverNote = -1;
+        hoverZone = Zone::none;
+        repaint();
+    }
+}
+
+void NoteEditor::showEditMenu (int noteIndex, juce::Point<float> position)
+{
+    if (noteIndex >= 0 && ! notes[(size_t) noteIndex].selected)
+    {
+        for (auto& n : notes) n.selected = false;
+        notes[(size_t) noteIndex].selected = true;
+        engine.setNotes (notes);
+        seenModel = engine.getModelVersion();
+        notifySelection();
+        repaint();
+    }
+
+    juce::PopupMenu m;
+    if (noteIndex >= 0)
+    {
+        const auto& n = notes[(size_t) noteIndex];
+        const bool canMerge = noteIndex + 1 < (int) notes.size() && n.endFrame == notes[(size_t) noteIndex + 1].startFrame;
+        m.addItem (1, "Snap to nearest note");
+        m.addItem (2, "Flatten vibrato");
+        m.addItem (3, "Straighten pitch drift");
+        m.addSeparator();
+        m.addItem (4, "Split here");
+        m.addItem (5, "Merge with next note", canMerge);
+        m.addItem (10, "Cut from next note", noteIndex + 1 < (int) notes.size() && canCutBetween (n, notes[(size_t) noteIndex + 1], analysis->hop));
+        m.addItem (11, "Cut from previous note", noteIndex > 0 && canCutBetween (notes[(size_t) noteIndex - 1], n, analysis->hop));
+        m.addItem (6, n.muted ? "Unmute" : "Mute");
+        m.addItem (7, "Reset note");
+        m.addItem (9, "Clear slide shape", ! n.bend.empty());
+        m.addSeparator();
+    }
+    m.addItem (8, "Select all notes");
+    juce::PopupMenu tools;
+    const char* names[] = { "Main", "Pitch", "Time", "Vibrato", "Drift", "Formant", "Volume", "Split", "Slide" };
+    for (int i = 0; i < 9; ++i)
+        tools.addItem (100 + i, names[i], true, (int) state.tool == i);
+    m.addSubMenu ("Tool", tools);
+
+    const auto screen = localPointToGlobal (position.toInt());
+    const double clickSample = snapToMagnet (sampleForX (position.x), juce::ModifierKeys::currentModifiers);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea ({ screen.x, screen.y, 1, 1 }),
+                     [safe = juce::Component::SafePointer<NoteEditor> (this), noteIndex, clickSample] (int choice)
+                     {
+                         if (safe != nullptr && choice != 0)
+                             safe->runEditMenuChoice (choice, noteIndex, clickSample);
+                     });
+}
+
+void NoteEditor::runEditMenuChoice (int choice, int noteIndex, double clickSample)
+{
+    if (choice >= 100)
+    {
+        state.tool = (Tool) (choice - 100);
+        if (state.onToolChanged) state.onToolChanged();
+        repaint();
+        return;
+    }
+    if (choice == 8) { selectAll (true); return; }
+    if (analysis == nullptr || ! juce::isPositiveAndBelow (noteIndex, (int) notes.size()))
+        return;
+
+    switch (choice)
+    {
+        case 1: applyToSelection ([this] (Note& n) { n.pitchOffset += (state.snap == SnapMode::off ? std::round (n.center()) : state.snapPitch (n.center())) - n.center(); }); break;
+        case 2: applyToSelection ([] (Note& n) { n.modScale = 0.0f; }); break;
+        case 3: applyToSelection ([] (Note& n) { n.driftScale = 0.0f; }); break;
+        case 4:
+        {
+            const auto& n = notes[(size_t) noteIndex];
+            const double frac = (clickSample - n.outStart) / juce::jmax (1.0, n.outEnd - n.outStart);
+            const int frame = (int) std::lround (n.startFrame + frac * (n.endFrame - n.startFrame));
+            engine.pushUndo();
+            for (auto& o : notes) o.selected = false;
+            splitNote (notes, noteIndex, frame, *analysis);
+            commit();
+            notifySelection();
+            break;
+        }
+        case 5:
+            engine.pushUndo();
+            mergeWithNext (notes, noteIndex, *analysis);
+            commit();
+            notifySelection();
+            break;
+        case 6: { const bool mute = ! notes[(size_t) noteIndex].muted; applyToSelection ([mute] (Note& n) { n.muted = mute; }); break; }
+        case 7: applyToSelection ([] (Note& n) { resetNote (n); }); break;
+        case 9: applyToSelection ([] (Note& n) { n.bend.clear(); }); break;
+        case 10:
+        case 11:
+        {
+            const int left = choice == 10 ? noteIndex : noteIndex - 1;
+            engine.pushUndo();
+            cutBetweenNotes (notes, left, *analysis);
+            commit();
+            break;
+        }
+        default: break;
+    }
+}
+
 void NoteEditor::mouseDown (const juce::MouseEvent& e)
 {
     grabKeyboardFocus();
-    dragStart = e.position;
+    dragStart = lastMouse = e.position;
+    dragReadout.clear();
+    pendingAudition = -1;
     drag = Drag::none;
     gestureUndoPushed = false;
-    timeEngaged = pitchEngaged = false;
+    timeEngaged = pitchEngaged = fineDrag = false;
     if (e.position.x < (float) keyW && e.position.y > (float) rulerH)
     {
         // click = hear the key; shift+click also turns that note on/off for snapping and correction
@@ -669,7 +1012,7 @@ void NoteEditor::mouseDown (const juce::MouseEvent& e)
     }
     if (e.position.y < (float) rulerH && e.position.x >= (float) keyW && analysis != nullptr)
     {
-        setMarker (sampleForX (e.position.x), true);
+        setMarker (snapToMagnet (sampleForX (e.position.x), e.mods), true);
         drag = Drag::marker;
         return;
     }
@@ -684,12 +1027,30 @@ void NoteEditor::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
-    bool nearL, nearR;
-    const int hit = hitNote (e.position, nearL, nearR);
+    int hit = -1, grabbedFrame = -1;
+    const Zone zone = zoneAt (e.position, hit, &grabbedFrame);
+    const bool nearL = zone == Zone::edgeLeft, nearR = zone == Zone::edgeRight;
+
+    if (e.mods.isPopupMenu())
+    {
+        showEditMenu (hit, e.position);
+        return;
+    }
 
     if (state.tool == Tool::split)
     {
         if (hit < 0) return;
+        // on the line where two joined notes meet: cut them apart
+        const int leftOfCut = nearL ? hit - 1 : nearR ? hit : -1;
+        if (! e.mods.isAltDown() && leftOfCut >= 0 && leftOfCut + 1 < (int) notes.size()
+            && canCutBetween (notes[(size_t) leftOfCut], notes[(size_t) leftOfCut + 1], analysis->hop))
+        {
+            engine.pushUndo();
+            cutBetweenNotes (notes, leftOfCut, *analysis);
+            commit();
+            notifySelection();
+            return;
+        }
         engine.pushUndo();
         auto& n = notes[(size_t) hit];
         if (e.mods.isAltDown())
@@ -697,7 +1058,7 @@ void NoteEditor::mouseDown (const juce::MouseEvent& e)
         else
         {
             // convert the click position back to an original analysis frame within this note
-            const double out = sampleForX (e.position.x);
+            const double out = snapToMagnet (sampleForX (e.position.x), e.mods);
             const double frac = (out - n.outStart) / juce::jmax (1.0, n.outEnd - n.outStart);
             const int frame = (int) std::lround (n.startFrame + frac * (n.endFrame - n.startFrame));
             for (auto& o : notes) o.selected = false;
@@ -733,10 +1094,23 @@ void NoteEditor::mouseDown (const juce::MouseEvent& e)
 
     dragInitial = notes;
     dragNote = hit;
+    if (zone == Zone::line)
+    {
+        drag = Drag::bend;
+        bendFrame = (double) grabbedFrame;
+        repaint();
+        return;
+    }
     switch (state.tool)
     {
         case Tool::main:
-            drag = nearL ? Drag::stretchLeft : nearR ? Drag::stretchRight : Drag::move;
+            if (zone == Zone::vibrato || zone == Zone::drift)
+            {
+                drag = Drag::param;
+                dragTool = zone == Zone::vibrato ? Tool::modulation : Tool::drift;
+            }
+            else
+                drag = nearL ? Drag::stretchLeft : nearR ? Drag::stretchRight : Drag::move;
             break;
         case Tool::time:
             drag = nearL ? Drag::stretchLeft : nearR ? Drag::stretchRight : Drag::timeOnly;
@@ -746,9 +1120,10 @@ void NoteEditor::mouseDown (const juce::MouseEvent& e)
             break;
         default:
             drag = Drag::param;
+            dragTool = state.tool;
             break;
     }
-    if (hn.selected && (state.tool == Tool::main || state.tool == Tool::pitch))
+    if (hn.selected && (state.tool == Tool::main || state.tool == Tool::pitch) && zone == Zone::body)
         audition (hn);
     repaint();
 }
@@ -775,6 +1150,7 @@ void NoteEditor::mouseDrag (const juce::MouseEvent& e)
         return;
     }
     const float dx = e.position.x - dragStart.x, dy = e.position.y - dragStart.y;
+    lastMouse = e.position;
     auto ensureUndo = [this]
     {
         if (! gestureUndoPushed) { engine.pushUndo(); gestureUndoPushed = true; }
@@ -803,36 +1179,94 @@ void NoteEditor::mouseDrag (const juce::MouseEvent& e)
         case Drag::pitchOnly:
         case Drag::timeOnly:
         {
-            if (! timeEngaged && drag != Drag::pitchOnly && std::abs (dx) > (drag == Drag::timeOnly ? 2.0f : 8.0f))
-                timeEngaged = true;
-            if (! pitchEngaged && drag != Drag::timeOnly && std::abs (dy) > juce::jmax (3.0f, pxPerSemi * 0.35f))
-                pitchEngaged = true;
+            // A move starts in whichever direction the hand went first. Changing pitch must not nudge the note
+            // sideways by accident (or the reverse): the other direction takes a clear, deliberate move.
+            // Shift: fine pitch, one pixel = one cent with no snapping. It stays on until the mouse is let go,
+            // so lifting Shift a moment before the button does not throw the fine adjustment away.
+            if (drag != Drag::timeOnly && e.mods.isShiftDown() && ! fineDrag)
+            {
+                fineDrag = true;
+                fineFromDy = pitchEngaged ? dy : 0.0f;
+                fineFromDelta = pitchEngaged ? notes[(size_t) dragNote].pitchOffset - dragInitial[(size_t) dragNote].pitchOffset : 0.0f;
+            }
+            const float pitchPx = fineDrag ? 1.5f : juce::jmax (3.0f, pxPerSemi * 0.35f);
+            if (drag == Drag::timeOnly)
+                timeEngaged = timeEngaged || std::abs (dx) > 2.0f;
+            else if (drag == Drag::pitchOnly)
+                pitchEngaged = pitchEngaged || std::abs (dy) > pitchPx;
+            else
+            {
+                if (! timeEngaged && ! fineDrag && (pitchEngaged ? (std::abs (dx) > 36.0f && std::abs (dx) > 2.0f * std::abs (dy))
+                                                   : (std::abs (dx) > 8.0f && std::abs (dx) > std::abs (dy))))
+                    timeEngaged = true;
+                if (! pitchEngaged && (timeEngaged && ! fineDrag ? std::abs (dy) > juce::jmax (12.0f, pxPerSemi * 1.2f) : std::abs (dy) > pitchPx))
+                    pitchEngaged = true;
+            }
             if (! timeEngaged && ! pitchEngaged)
                 return;
             ensureUndo();
             notes = dragInitial;
             if (timeEngaged)
-                moveNotesInTime (notes, dragInitial, dx * samplesPerPx, *analysis);
+            {
+                const double from = dragInitial[(size_t) dragNote].outStart;
+                moveNotesInTime (notes, dragInitial, snapToMagnet (from + dx * samplesPerPx, e.mods) - from, *analysis);
+            }
             if (pitchEngaged)
             {
                 const auto& anchor = dragInitial[(size_t) dragNote];
                 float target = anchor.center() - dy / pxPerSemi;
                 if (! e.mods.isAltDown())
                     target = state.snapPitch (target);
-                const float delta = target - anchor.center();
+                const float delta = fineDrag ? fineFromDelta - std::round (dy - fineFromDy) * 0.01f : target - anchor.center();
                 for (size_t i = 0; i < notes.size(); ++i)
                     if (notes[i].selected) notes[i].pitchOffset = dragInitial[i].pitchOffset + delta;
             }
             commit();
+            {
+                const auto& n = notes[(size_t) dragNote];
+                juce::String text;
+                if (pitchEngaged) text << midiToName (n.center()) << " " << centsText (n.center());
+                if (pitchEngaged && fineDrag && centsText (n.center()).isNotEmpty()) text << " cents";
+                if (timeEngaged)
+                {
+                    const int ms = juce::roundToInt ((n.outStart - dragInitial[(size_t) dragNote].outStart) / sr() * 1000.0);
+                    if (text.isNotEmpty()) text << "   ";
+                    text << (ms > 0 ? "+" : "") << ms << " ms";
+                }
+                dragReadout = text;
+            }
             return;
         }
 
         case Drag::stretchLeft:
         case Drag::stretchRight:
             ensureUndo();
-            stretchNoteEdge (notes, dragInitial, dragNote, drag == Drag::stretchLeft, dx * samplesPerPx, *analysis);
+            {
+                const auto& o = dragInitial[(size_t) dragNote];
+                const double edge = drag == Drag::stretchLeft ? o.outStart : o.outEnd;
+                stretchNoteEdge (notes, dragInitial, dragNote, drag == Drag::stretchLeft, snapToMagnet (edge + dx * samplesPerPx, e.mods) - edge, *analysis);
+            }
             commit();
+            {
+                const auto& n = notes[(size_t) dragNote];
+                const auto& o = dragInitial[(size_t) dragNote];
+                const int ms = juce::roundToInt ((n.outEnd - n.outStart) / sr() * 1000.0);
+                const int change = juce::roundToInt (((n.outEnd - n.outStart) - (o.outEnd - o.outStart)) / sr() * 1000.0);
+                dragReadout = "Length " + juce::String (ms) + " ms (" + (change >= 0 ? "+" : "") + juce::String (change) + ")";
+            }
             return;
+
+        case Drag::bend:
+        {
+            if (std::abs (dy) < 1.0f && ! gestureUndoPushed)
+                return;
+            ensureUndo();
+            const float semis = -dy / pxPerSemi;
+            pullPitchLine (notes[(size_t) dragNote], dragInitial[(size_t) dragNote], bendFrame, slideRadiusFrames (e.mods), semis);
+            commit();
+            dragReadout = "Slide " + juce::String (semis >= 0.0f ? "+" : "") + juce::String (semis, 1) + " st";
+            return;
+        }
 
         case Drag::param:
         {
@@ -845,7 +1279,7 @@ void NoteEditor::mouseDrag (const juce::MouseEvent& e)
                 if (! notes[i].selected) continue;
                 const auto& o = dragInitial[i];
                 auto& n = notes[i];
-                switch (state.tool)
+                switch (dragTool)
                 {
                     case Tool::modulation: n.modScale = juce::jlimit (0.0f, 3.0f, o.modScale + v / 100.0f); break;
                     case Tool::drift:      n.driftScale = juce::jlimit (0.0f, 3.0f, o.driftScale + v / 100.0f); break;
@@ -856,6 +1290,17 @@ void NoteEditor::mouseDrag (const juce::MouseEvent& e)
             }
             commit();
             notifySelection();
+            {
+                const auto& n = notes[(size_t) dragNote];
+                switch (dragTool)
+                {
+                    case Tool::modulation: dragReadout = "Vibrato " + juce::String (juce::roundToInt (n.modScale * 100.0f)) + "%"; break;
+                    case Tool::drift:      dragReadout = "Drift " + juce::String (juce::roundToInt (n.driftScale * 100.0f)) + "%"; break;
+                    case Tool::formant:    dragReadout = "Formant " + juce::String (n.formant, 1) + " st"; break;
+                    case Tool::amplitude:  dragReadout = "Volume " + juce::String (n.gainDb, 1) + " dB"; break;
+                    default: break;
+                }
+            }
             return;
         }
 
@@ -876,6 +1321,10 @@ void NoteEditor::mouseUp (const juce::MouseEvent&)
         engine.setNotes (notes);
         seenModel = engine.getModelVersion();
     }
+    // after moving a note's pitch, play it back so you hear the result right away
+    if (((drag == Drag::move || drag == Drag::pitchOnly) && pitchEngaged) || (drag == Drag::bend && gestureUndoPushed))
+        pendingAudition = dragNote;
+    dragReadout.clear();
     drag = Drag::none;
     notifySelection();
     repaint();
@@ -902,7 +1351,44 @@ void NoteEditor::dragMarkerTo (float x)
         viewStart = juce::jlimit (-g.getWidth() * samplesPerPx * 0.5, juce::jmax (0.0, maxStart), viewStart + step);
         updateScrollBars();
     }
-    setMarker (sampleForX (juce::jlimit ((float) g.getX(), (float) g.getRight(), x)), false);
+    setMarker (snapToMagnet (sampleForX (juce::jlimit ((float) g.getX(), (float) g.getRight(), x)), juce::ModifierKeys::currentModifiers), false);
+}
+
+double NoteEditor::currentMagnetBeats() const
+{
+    return state.magnetBeats (60.0 / juce::jmax (1.0, state.bpm()) * sr() / samplesPerPx);
+}
+
+bool NoteEditor::spaceBar()
+{
+    if (engine.isPreviewing())
+    {
+        engine.stopPreview();
+        repaint();
+        return true;
+    }
+    if (state.hostLinked() || ! state.isPlaying())
+    {
+        togglePreview();
+        return true;
+    }
+    return false; // FL is playing and there is no link: FL's own Space shortcut should get it
+}
+
+void NoteEditor::focusPitchOnVisibleNotes()
+{
+    const auto g = gridArea();
+    const double s0 = sampleForX ((float) g.getX()), s1 = sampleForX ((float) g.getRight());
+    float lo = 200.0f, hi = -200.0f;
+    for (auto& n : notes)
+        if (n.outEnd > s0 && n.outStart < s1) { lo = juce::jmin (lo, n.center()); hi = juce::jmax (hi, n.center()); }
+    if (hi < lo)
+        return;
+    lo -= 3.0f;
+    hi += 3.0f;
+    if (hi - lo < 14.0f) { const float mid = (lo + hi) * 0.5f; lo = mid - 7.0f; hi = mid + 7.0f; }
+    pxPerSemi = juce::jlimit (6.0f, 36.0f, (float) g.getHeight() / (hi - lo));
+    topMidi = juce::jmin (maxMidi, hi + ((float) g.getHeight() / pxPerSemi - (hi - lo)) * 0.5f);
 }
 
 void NoteEditor::togglePreview()
@@ -948,6 +1434,23 @@ juce::String NoteEditor::getTooltip()
                    ? "Playback marker (linked to FL): click or drag to move FL's song position. Double-click or press P to play/stop FL from here; Home jumps to the start of the take."
                    : "Playback marker: click or drag to move it. Double-click or press P to play the edited vocal from here; Home jumps to the start. "
                      "Set up the FL link (button in the toolbar) to make this move FL's own playhead.";
+    if (state.tool == Tool::slide && p.x >= keyW && p.y >= rulerH)
+        return "Slide tool: drag up or down to pull the pitch line at this spot, leaving the rest of the note where it is. "
+               "Hold Shift for a small area, Ctrl for a large one. Double-click clears the note's slide shape.";
+    if (state.tool == Tool::main && p.x >= keyW && p.y >= rulerH)
+    {
+        int idx = -1;
+        switch (zoneAt (p.toFloat(), idx))
+        {
+            case Zone::body:     return "Drag up or down to change the pitch (it snaps to notes, hold Alt for free). Drag sideways to move it in time. Double-click: snap to the nearest note. Right-click: more options.";
+            case Zone::edgeLeft:
+            case Zone::edgeRight: return "Drag to make this note longer or shorter.";
+            case Zone::vibrato:  return "Vibrato: drag up for more, down for less. Double-click to flatten it or bring it back.";
+            case Zone::drift:    return "Pitch drift: drag down to straighten slow wobbles and scoops, up to exaggerate them. Double-click to straighten it or bring it back.";
+            case Zone::line:     return "Pitch line: drag up or down to reshape this part of the slide. Double-click clears the slide shape.";
+            case Zone::none:     break;
+        }
+    }
     return {};
 }
 
@@ -960,14 +1463,17 @@ void NoteEditor::mouseDoubleClick (const juce::MouseEvent& e)
         else setMarker (marker, true);
         return;
     }
-    bool l, r;
-    const int hit = hitNote (e.position, l, r);
+    if (e.mods.isPopupMenu())
+        return;
+    int hit = -1;
+    const Zone zone = zoneAt (e.position, hit);
     if (hit < 0 || analysis == nullptr)
         return;
     engine.pushUndo();
     auto& n = notes[(size_t) hit];
-    switch (state.tool)
+    switch (zone == Zone::vibrato ? Tool::modulation : zone == Zone::drift ? Tool::drift : zone == Zone::line ? Tool::slide : state.tool)
     {
+        case Tool::slide: n.bend.clear(); break;
         case Tool::main:
         case Tool::pitch:
             // snap the pitch centre (to the nearest semitone when snapping is off)
@@ -1001,6 +1507,11 @@ void NoteEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWhe
         const double anchor = sampleForX (e.position.x);
         samplesPerPx = juce::jlimit (2.0, 4000.0, samplesPerPx * std::exp (-w.deltaY * 2.5));
         viewStart = anchor - (e.position.x - (float) g.getX()) * samplesPerPx;
+        if (w.deltaY < 0.0f)
+        {
+            viewStart = juce::jmax (viewStart, -8.0 * samplesPerPx);
+            focusPitchOnVisibleNotes(); // zooming out to see more notes: fit the height to those notes
+        }
     }
     else if (e.mods.isCommandDown() && e.mods.isShiftDown())
     {
@@ -1025,6 +1536,11 @@ void NoteEditor::mouseMagnify (const juce::MouseEvent& e, float scale)
     const double anchor = sampleForX (e.position.x);
     samplesPerPx = juce::jlimit (2.0, 4000.0, samplesPerPx / scale);
     viewStart = anchor - (e.position.x - (float) gridArea().getX()) * samplesPerPx;
+    if (scale < 1.0f)
+    {
+        viewStart = juce::jmax (viewStart, -8.0 * samplesPerPx);
+        focusPitchOnVisibleNotes();
+    }
     updateScrollBars();
     repaint();
 }
@@ -1083,9 +1599,13 @@ bool NoteEditor::keyPressed (const juce::KeyPress& k)
     if (code == '0') { applyToSelection ([] (Note& n) { resetNote (n); }); return true; }
     if (! mods.isAnyModifierKeyDown() && (code == 'P' || code == 'p')) { togglePreview(); return true; }
     if (code == juce::KeyPress::homeKey) { setMarker (0.0, true); viewStart = juce::jmin (viewStart, 0.0); updateScrollBars(); return true; }
-    if (! mods.isAnyModifierKeyDown() && code >= '1' && code <= '8')
+    if (! mods.isAnyModifierKeyDown() && code >= '1' && code <= '9')
     {
-        state.tool = (Tool) (code - '1');
+        if (code == heldToolKey)
+            return true; // the key is only being held down: don't flip back and forth
+        heldToolKey = code;
+        const auto pressed = (Tool) (code - '1');
+        state.tool = state.tool == pressed ? Tool::main : pressed; // the same key again goes back to the main tool
         if (state.onToolChanged) state.onToolChanged();
         repaint();
         return true;
@@ -1095,6 +1615,8 @@ bool NoteEditor::keyPressed (const juce::KeyPress& k)
 
 void NoteEditor::timerCallback()
 {
+    if (heldToolKey != 0 && ! juce::KeyPress::isKeyCurrentlyDown (heldToolKey))
+        heldToolKey = 0;
     // keep scrolling while the marker is held past the edge of the view
     if (drag == Drag::marker && juce::ModifierKeys::currentModifiers.isLeftButtonDown())
     {
@@ -1105,6 +1627,12 @@ void NoteEditor::timerCallback()
     }
     if (drag == Drag::none && engine.getModelVersion() != seenModel)
         refreshFromEngine();
+    if (pendingAudition >= 0 && drag == Drag::none && engine.isRenderCurrent())
+    {
+        if (juce::isPositiveAndBelow (pendingAudition, (int) notes.size()))
+            audition (notes[(size_t) pendingAudition]);
+        pendingAudition = -1;
+    }
 
     const bool live = state.isPlaying() || engine.isPreviewing() || engine.isAnalysing()
                       || engine.getCaptureState() == Engine::CaptureState::capturing;
@@ -1120,19 +1648,6 @@ void NoteEditor::timerCallback()
                 repaint();
             }
             lastHostPosition = hp;
-        }
-    }
-    const bool previewing = engine.isPreviewing();
-    if (live && state.follow && (state.isPlaying() || previewing) && analysis != nullptr && drag == Drag::none)
-    {
-        const auto g = gridArea();
-        const double pos = previewing && ! state.isPlaying() ? engine.getPreviewPosition()
-                                                             : (double) (state.playheadSample() - engine.getTakeStart());
-        const float x = xForSample (pos);
-        if (pos >= 0.0 && (x > (float) g.getRight() - (float) g.getWidth() * 0.1f || x < (float) g.getX()))
-        {
-            viewStart = pos - g.getWidth() * 0.1 * samplesPerPx;
-            updateScrollBars();
         }
     }
     if (live || wasLive)
