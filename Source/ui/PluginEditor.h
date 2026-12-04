@@ -17,6 +17,8 @@ public:
     void paint (juce::Graphics&) override;
     void paintOverChildren (juce::Graphics&) override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
+    bool keyStateChanged (bool isKeyDown) override;
 
     // drag & drop audio files (from FL's browser or Explorer) to edit them without recording
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
@@ -31,6 +33,8 @@ private:
     void syncScale();
     void showCorrectPitch();
     void showQuantize();
+    void showMagnetMenu();
+    void updateMagnetButton();
     void onTransfer();
     void importFile (const juce::File& f);
 
@@ -47,9 +51,10 @@ private:
     nf::TransportButton toStartButton { nf::TransportButton::Kind::toStart }, playButton { nf::TransportButton::Kind::playStop };
     juce::OwnedArray<juce::TextButton> toolButtons;
     juce::TextButton undoButton { "Undo" }, redoButton { "Redo" }, fitButton { "Fit" },
-                     spectrumButton { "Spectrum" }, followButton { "Follow" },
+                     spectrumButton { "Spectrum" },
                      correctButton { "Correct Pitch..." }, quantizeButton { "Quantize Time..." },
                      detectKeyButton { "Detect Key" }, clearButton { "Clear" };
+    nf::MagnetButton magnetButton;
     juce::ComboBox snapBox, keyBox, scaleBox;
     juce::Label snapLabel, keyLabel, status;
 
@@ -60,5 +65,7 @@ private:
     bool dragHover = false;
     juce::ScopedMessageBox messageBox;
     int blink = 0;
+    bool spaceHeld = false;      // so holding Space does not start and stop over and over
+    juce::uint32 lastSpaceMs = 0;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NoteForgeEditor)
 };

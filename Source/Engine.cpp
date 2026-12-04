@@ -40,7 +40,8 @@ namespace
     {
         return a.startFrame == b.startFrame && a.endFrame == b.endFrame && a.pitchOffset == b.pitchOffset
                && a.modScale == b.modScale && a.driftScale == b.driftScale && a.formant == b.formant
-               && a.gainDb == b.gainDb && a.muted == b.muted && a.outStart == b.outStart && a.outEnd == b.outEnd;
+               && a.gainDb == b.gainDb && a.muted == b.muted && a.outStart == b.outStart && a.outEnd == b.outEnd
+               && a.bend == b.bend;
     }
 
     // 4-point Catmull-Rom interpolation (used when the host rate differs from the take's rate)
@@ -160,6 +161,7 @@ void Engine::captureBlock (juce::int64 pos, const float* const* in, int numIn, i
 
 void Engine::transportStopped()
 {
+    resyncGaveUp = false;
     CaptureState expected = CaptureState::capturing;
     if (captureState.compare_exchange_strong (expected, CaptureState::finished))
         notify();
@@ -216,24 +218,80 @@ void Engine::readPlayback (juce::int64 hostPos, double hostRate, float* const* o
     const auto len = (juce::int64) front[0].size();
     const int numCh = (int) front.size();
     const double ratio = takeRate.load() / hostRate;
-
-    if (std::abs (ratio - 1.0) < 1.0e-9)
-    {
-        for (int i = 0; i < n; ++i)
-        {
-            const auto idx = hostPos + i - start;
-            if (idx < 0 || idx >= len) continue;
-            for (int oc = 0; oc < numOut; ++oc)
-                out[oc][i] = front[(size_t) juce::jmin (oc, numCh - 1)][(size_t) idx];
-        }
+    const bool sameRate = std::abs (ratio - 1.0) < 1.0e-9;
+    if (take.empty() || take[0].size() != front[0].size() || numOut < 1)
         return;
+    const auto& source = take[0];
+
+    if (hostPos != checkNext)
+    {
+        checkXY = checkXX = checkYY = 0.0;
+        checkCount = 0;
     }
+    checkNext = hostPos + n;
+
+    constexpr float fadeStep = 1.0f / 256.0f;
     for (int i = 0; i < n; ++i)
     {
-        const double p = (double) (hostPos + i) * ratio - (double) start;
-        if (p < 0.0 || p >= (double) (len - 1)) continue;
+        const double p = sameRate ? (double) (hostPos + i - start) : (double) (hostPos + i) * ratio - (double) start;
+        const bool inside = p >= 0.0 && p < (double) (sameRate ? len : len - 1);
+
+        // what the host sends right now against the original recording at this song position
+        const float x = out[0][i];
+        const float y = ! inside ? 0.0f : sameRate ? source[(size_t) p] : cubicAt (source, p);
+        checkXY += (double) x * y;
+        checkXX += (double) x * x;
+        checkYY += (double) y * y;
+        if (++checkCount == 2048)
+            judgeInputWindow();
+
+        const float target = replacing.load (std::memory_order_relaxed) ? 1.0f : 0.0f;
+        replaceGain = target > replaceGain ? juce::jmin (target, replaceGain + fadeStep) : juce::jmax (target, replaceGain - fadeStep);
+        if (! inside || replaceGain <= 0.0f)
+            continue;
         for (int oc = 0; oc < numOut; ++oc)
-            out[oc][i] = cubicAt (front[(size_t) juce::jmin (oc, numCh - 1)], p);
+        {
+            const auto& ch = front[(size_t) juce::jmin (oc, numCh - 1)];
+            const float v = sameRate ? ch[(size_t) p] : cubicAt (ch, p);
+            out[oc][i] = replaceGain >= 1.0f ? v : out[oc][i] + (v - out[oc][i]) * replaceGain;
+        }
+    }
+}
+
+void Engine::judgeInputWindow()
+{
+    // The take only replaces the input while the host is really playing that recording at that spot. If the clip
+    // was muted, moved or removed, whatever the host sends passes through, and a moved clip is searched for.
+    const double sourceRms = std::sqrt (checkYY / checkCount), inputRms = std::sqrt (checkXX / checkCount);
+    enum { unknown, same, gone, different } verdict = unknown;
+    if (sourceRms > 0.0008)
+    {
+        if (inputRms < 1.0e-4)
+            verdict = gone;
+        else
+            verdict = checkXY / std::sqrt (checkXX * checkYY) > 0.4 ? same : different;
+    }
+    else if (inputRms > 0.0015)
+        verdict = different;
+
+    checkXY = checkXX = checkYY = 0.0;
+    checkCount = 0;
+    if (verdict == same)
+    {
+        checkBad = 0;
+        if (++checkGood >= 2)
+        {
+            replacing = true;
+            inputElsewhere = false;
+        }
+    }
+    else if (verdict != unknown)
+    {
+        checkGood = 0;
+        if (++checkBad >= 3)
+            replacing = false;
+        if (verdict == different && checkBad >= 3)
+            inputElsewhere = true;
     }
 }
 
@@ -411,6 +469,20 @@ void Engine::run()
             doAnalysis();
         if (importPending.load())
             doImport();
+        if (resyncing.load() && ! inputElsewhere.load())
+        {
+            // the recording is back where we expected it
+            resyncing = false;
+            syncWanted = false;
+            syncReady = false;
+        }
+        if (inputElsewhere.load() && ! syncWanted.load() && ! resyncGaveUp.load())
+        {
+            resetSyncBuffer();
+            syncAttempts = 0;
+            resyncing = true;
+            syncWanted = true;
+        }
         if (syncReady.load())
             doSync();
 
@@ -574,6 +646,7 @@ void Engine::doAnalysis()
                         {
                             nn.outStart = on.outStart + shift;
                             nn.outEnd = on.outEnd + shift;
+                            nn.bend = on.bend;
                         }
                         break;
                     }
@@ -666,8 +739,12 @@ void Engine::doRender()
             renderedEdit = ver;
             return;
         }
-        const double pad = 0.25 * a->sampleRate; // covers boundary fades and the grain-chain re-lock
-        range = { juce::jmax (0, (int) (lo - pad)), juce::jmin (len, (int) (hi + pad)) };
+        const double pad = 0.1 * a->sampleRate; // covers the boundary fades
+        // Grains after the edit land in new places until the new chain meets the old one again. Stopping
+        // before that point would splice two out-of-phase waveforms together, which is heard as a click.
+        const int rejoin = findGrainChainRejoin (*a, renderedNotes, n, (int) juce::jmin ((double) len, hi + pad));
+        const int tail = (int) (0.02 * a->sampleRate) + 6 * a->hop; // last old grain + the loudness matcher's reach
+        range = { juce::jmax (0, (int) (lo - pad)), juce::jmin (len, rejoin + tail) };
     }
 
     // bring `back` up to date with `front` where the previous render changed only `front`
@@ -855,6 +932,8 @@ juce::ValueTree Engine::saveState() const
         c.setProperty ("mu", n.muted, nullptr);
         c.setProperty ("os", n.outStart, nullptr);
         c.setProperty ("oe", n.outEnd, nullptr);
+        if (! n.bend.empty())
+            c.setProperty ("bd", toBlock (n.bend), nullptr);
         nt.appendChild (c, nullptr);
     }
     t.appendChild (nt, nullptr);
@@ -950,6 +1029,12 @@ void Engine::loadState (const juce::ValueTree& t)
             n.muted = c["mu"];
             n.outStart = c["os"];
             n.outEnd = c["oe"];
+            if (c.hasProperty ("bd"))
+            {
+                n.bend = fromBlock<float> (c["bd"]);
+                if ((int) n.bend.size() != n.endFrame - n.startFrame)
+                    n.bend.clear();
+            }
             r.notes.push_back (n);
         }
     }
@@ -1107,8 +1192,23 @@ void Engine::doSync()
         takeStart = hostStartTake - r.offset;
         synced = true;
         syncWanted = false;
+        syncReady = false;
+        resyncing = false;
+        inputElsewhere = false;
         const juce::ScopedLock il (importLock);
-        statusText = "Lined up " + importedName + juce::String::formatted (" with the song (match %.0f%%)", r.confidence * 100.0f);
+        statusText = "Lined up " + (importedName.isNotEmpty() ? importedName : juce::String ("the vocal")) + juce::String::formatted (" with the song (match %.0f%%)", r.confidence * 100.0f);
+    }
+    else if (resyncing.load())
+    {
+        // looked for a moved clip and it isn't this recording: stop looking until the transport stops
+        if (++syncAttempts >= 6)
+        {
+            resyncGaveUp = true;
+            resyncing = false;
+            syncWanted = false;
+        }
+        syncCount = 0; syncNext = -1;
+        syncReady = false;
     }
     else
     {

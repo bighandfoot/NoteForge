@@ -2,6 +2,7 @@
 #include "Scale.h"
 #include <cstdint>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace nf
@@ -47,6 +48,7 @@ struct Note
     float formant = 0.0f;             // formant shift in semitones
     float gainDb = 0.0f;
     bool muted = false;
+    std::vector<float> bend;          // hand-drawn semitone offsets per frame of this note (empty = none)
 
     double outStart = 0.0, outEnd = 0.0; // position on the output timeline, in samples
     bool selected = false;
@@ -64,9 +66,17 @@ public:
     double toOutput (double inSample) const;
     double toInput (double outSample) const;
 
+    // Silent stretches of the output: gaps opened between notes that were sung joined together.
+    double holdEndAt (double outSample) const;              // end of the silence containing this position, or -1
+    bool overlapsHold (double outStart, double outEnd) const;
+
 private:
     std::vector<double> in, out;
+    std::vector<std::pair<double, double>> holds;
 };
+
+// True when notes sung joined together have been pulled apart: there is no audio to fill that gap, so it is silence.
+bool isCutApart (const Note& left, const Note& right, int hop);
 
 // Per-frame control curves consumed by the renderer (indexed by ORIGINAL frame).
 struct RenderCurves
@@ -90,9 +100,15 @@ void moveNotesInTime (std::vector<Note>& notes, const std::vector<Note>& initial
 void stretchNoteEdge (std::vector<Note>& notes, const std::vector<Note>& initial, int index, bool leftEdge,
                       double delta, const Analysis& a);
 bool splitNote (std::vector<Note>& notes, int index, int frame, const Analysis& a);
+bool canCutBetween (const Note& left, const Note& right, int hop);        // are these two notes joined?
+// Opens a short silent gap between note `leftIndex` and the next one, so they stop following each other.
+bool cutBetweenNotes (std::vector<Note>& notes, int leftIndex, const Analysis& a);
 bool mergeWithNext (std::vector<Note>& notes, int index, const Analysis& a);
 void correctPitch (std::vector<Note>& notes, float centerAmount, float driftAmount, const Scale* scale);
 void quantizeTime (std::vector<Note>& notes, double gridSamples, double gridOffset, float amount, const Analysis& a);
+// Pulls the pitch line of `n` by `semitones` at `frame` (absolute analysis frame), fading out smoothly over
+// `radiusFrames` on both sides, starting from the shape the note had in `before`.
+void pullPitchLine (Note& n, const Note& before, double frame, double radiusFrames, float semitones);
 void resetNote (Note& n);                              // pitch/formant/gain edits only
 void resetTiming (std::vector<Note>& notes, int hop);  // all notes back to original timing
 } // namespace nf

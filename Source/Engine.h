@@ -36,6 +36,7 @@ public:
     void importAudioFile (const juce::File& file);                   // message thread
     bool isSynced() const noexcept { return synced.load(); }
     bool wantsSync() const noexcept { return syncWanted.load(); }
+    bool isReplacingInput() const noexcept { return replacing.load(); } // false while the host isn't playing this recording here
     void feedSync (juce::int64 hostPos, double hostRate, const float* const* in, int numCh, int n); // audio thread
     void placeAt (juce::int64 hostPos, double hostRate);              // message thread: manual placement
     juce::String getStatusText() const;                               // import / sync progress for the UI
@@ -83,6 +84,7 @@ public:
     void loadTakeBlocking (std::vector<float> mono, double sampleRate, juce::int64 timelineStart);
     void renderBlocking();
     std::vector<std::vector<float>> getRenderedCopy() const;
+    bool isRenderCurrent() const noexcept { return editVersion.load() == renderedEdit.load(); }
     bool waitUntilIdle (int timeoutMs);
     juce::Range<int> getLastRenderedRange() const noexcept { return lastRenderedRange; }
 
@@ -135,7 +137,8 @@ private:
     std::vector<Note> notes;
     std::vector<std::vector<Note>> undoStack, redoStack;
     std::atomic<juce::uint32> modelVersion { 1 }, renderVersion { 0 }, editVersion { 0 };
-    juce::uint32 renderedEdit = 0, spectrumEdit = 0;
+    std::atomic<juce::uint32> renderedEdit { 0 };
+    juce::uint32 spectrumEdit = 0;
     std::atomic<juce::uint32> lastEditMs { 0 };
 
     mutable juce::CriticalSection specLock;
@@ -154,6 +157,14 @@ private:
     std::atomic<juce::int64> syncStart { 0 }, syncNext { -1 };
     std::atomic<double> syncHostRate { 44100.0 };
     int syncAttempts = 0;
+
+    // does the host really play this recording at this song position? (audio thread, except the atomics)
+    void judgeInputWindow();
+    std::atomic<bool> replacing { true }, inputElsewhere { false }, resyncing { false }, resyncGaveUp { false };
+    double checkXY = 0.0, checkXX = 0.0, checkYY = 0.0;
+    int checkCount = 0, checkGood = 0, checkBad = 0;
+    juce::int64 checkNext = -1;
+    float replaceGain = 1.0f;
 
     std::atomic<bool> analysing { false }, cancelAnalysis { false };
     std::atomic<float> progress { 0.0f };

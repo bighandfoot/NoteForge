@@ -57,4 +57,9 @@ inline void addGrain (const GrainTarget& t, SampleFn&& src, double srcCenter, in
             t.wsum[pos] += w;
     }
 }
+// After editing notes, the grains of a new render differ from the previous render's until both chains land on
+// the same output position. Returns the first such position at or after `from` (or the take length): from there
+// on a render of `after` equals a render of `before`, so nothing past it needs re-rendering.
+int findGrainChainRejoin (const Analysis& a, const std::vector<Note>& before, const std::vector<Note>& after, int from);
+
 } // namespace nf
