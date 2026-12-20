@@ -7,15 +7,7 @@ namespace
 {
     constexpr int pad = 16, rowH = 22, keysW = 168, buttonsH = 28;
 
-    juce::PropertiesFile::Options settingsOptions()
-    {
-        juce::PropertiesFile::Options o;
-        o.applicationName = "NoteForge";
-        o.filenameSuffix = "settings";
-        o.folderName = "NoteForge";
-        o.osxLibrarySubFolder = "Application Support";
-        return o;
-    }
+    using theme::settingsOptions;
 
     juce::TextLayout bodyLayout (const juce::String& text, int width)
     {

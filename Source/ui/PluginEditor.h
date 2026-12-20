@@ -43,6 +43,8 @@ private:
     void importFile (const juce::File& f);
 
     NoteForgeProcessor& proc;
+    // the saved colour scheme, loaded before any part of the editor is made (they read the colours as they start)
+    bool schemeLoaded = [] { nf::theme::applyScheme (nf::theme::savedScheme()); return true; }();
     nf::theme::LookAndFeel lnf;
     nf::EditorState state;
     nf::NoteEditor noteEditor;
@@ -84,6 +86,13 @@ private:
     std::unique_ptr<nf::TutorialOverlay> tutorial;
     void showTutorial();
     std::vector<nf::TutorialOverlay::Step> tutorialSteps();
+
+    // clicking the NoteForge logo: colour scheme, tour, support
+    juce::Rectangle<int> logoArea;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void showLogoMenu();
+    void setColourScheme (int index);
     nf::FlBridge bridge;
     void showLinkHelp();
     std::unique_ptr<juce::FileChooser> chooser;

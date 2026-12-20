@@ -70,6 +70,9 @@ struct Note
     // A copy of another note's audio, played on top of the take (e.g. to build a harmony). Clones are rendered
     // on their own and added; they never take part in the take's chain of joined notes.
     bool clone = false;
+    // Deleted by the user: silent (muted) and no longer shown or selectable. It stays in the list so the take's
+    // timing around it is kept and undo brings it back. Clones are removed outright instead.
+    bool deleted = false;
 
     float center() const noexcept { return origCenter + pitchOffset; }
     bool isPoly() const noexcept { return ! polyMidi.empty(); }

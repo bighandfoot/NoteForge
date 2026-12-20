@@ -152,6 +152,8 @@ int NoteEditor::hitNote (juce::Point<float> p, bool& nearLeft, bool& nearRight) 
         return -1;
     for (int i = (int) notes.size() - 1; i >= 0; --i)
     {
+        if (notes[(size_t) i].deleted)
+            continue;
         const auto b = noteBounds (notes[(size_t) i]);
         if (! b.contains (p))
             continue;
@@ -223,7 +225,7 @@ NoteEditor::Zone NoteEditor::zoneAt (juce::Point<float> p, int& noteIndex, int* 
         for (int i = 0; i < (int) notes.size(); ++i)
         {
             const auto& n = notes[(size_t) i];
-            if (s < n.outStart || s >= n.outEnd)
+            if (n.deleted || s < n.outStart || s >= n.outEnd)
                 continue;
             noteIndex = i;
             float d = 0.0f;
@@ -247,7 +249,7 @@ NoteEditor::Zone NoteEditor::zoneAt (juce::Point<float> p, int& noteIndex, int* 
     for (int i = (int) notes.size() - 1; i >= 0; --i)
     {
         const auto b = noteBounds (notes[(size_t) i]);
-        if (b.getWidth() < 16.0f || p.x < b.getX() || p.x >= b.getRight())
+        if (notes[(size_t) i].deleted || b.getWidth() < 16.0f || p.x < b.getX() || p.x >= b.getRight())
             continue;
         if (p.y < b.getY() && p.y >= b.getY() - zoneHeight) { noteIndex = i; return Zone::vibrato; }
         if (p.y >= b.getBottom() && p.y < b.getBottom() + zoneHeight) { noteIndex = i; return Zone::drift; }
@@ -257,7 +259,7 @@ NoteEditor::Zone NoteEditor::zoneAt (juce::Point<float> p, int& noteIndex, int* 
     {
         const auto& n = notes[(size_t) i];
         const double s = sampleForX (p.x);
-        if (s < n.outStart - 6.0 * samplesPerPx || s > n.outEnd + 6.0 * samplesPerPx)
+        if (n.deleted || s < n.outStart - 6.0 * samplesPerPx || s > n.outEnd + 6.0 * samplesPerPx)
             continue;
         float d = 0.0f;
         const int k = closestLineFrame (n, p, 6.0f, d);
@@ -326,7 +328,7 @@ void NoteEditor::applyToSelection (const std::function<void (Note&)>& fn, bool p
 
 void NoteEditor::selectAll (bool select)
 {
-    for (auto& n : notes) n.selected = select;
+    for (auto& n : notes) n.selected = select && ! n.deleted;
     engine.setNotes (notes);
     seenModel = engine.getModelVersion();
     notifySelection();
@@ -375,7 +377,7 @@ void NoteEditor::redo() { if (engine.redo()) refreshFromEngine(); }
 void NoteEditor::correctPitchMacro (float centreAmount, float driftAmount)
 {
     if (analysis == nullptr) return;
-    if (selectedIndices().empty()) for (auto& n : notes) n.selected = true;
+    if (selectedIndices().empty()) for (auto& n : notes) n.selected = ! n.deleted;
     engine.pushUndo();
     // Snap: Scale -> the chosen notes; otherwise every note of the chromatic scale (both in the reference tuning)
     Scale chromatic = state.scale;
@@ -388,7 +390,7 @@ void NoteEditor::correctPitchMacro (float centreAmount, float driftAmount)
 void NoteEditor::quantizeTimeMacro (double beatsPerGrid, float amount)
 {
     if (analysis == nullptr) return;
-    if (selectedIndices().empty()) for (auto& n : notes) n.selected = true;
+    if (selectedIndices().empty()) for (auto& n : notes) n.selected = ! n.deleted;
     engine.pushUndo();
     const double grid = 60.0 / juce::jmax (1.0, state.bpm()) * beatsPerGrid * sr();
     quantizeTime (notes, grid, (double) engine.getTakeStart(), amount, *analysis);
@@ -555,7 +557,7 @@ void NoteEditor::paintNotes (juce::Graphics& g, juce::Rectangle<int> area)
     {
         const auto& n = notes[(size_t) i];
         const float x0 = xForSample (n.outStart), x1 = xForSample (n.outEnd);
-        if (x1 < visL || x0 > visR)
+        if (n.deleted || x1 < visL || x0 > visR)
             continue;
         const float cy = yForMidi (n.center());
         const float gainF = n.muted ? 0.25f : juce::jlimit (0.3f, 1.6f, std::sqrt (juce::Decibels::decibelsToGain (n.gainDb)));
@@ -604,6 +606,23 @@ void NoteEditor::paintNotes (juce::Graphics& g, juce::Rectangle<int> area)
         {
             g.setColour (theme::assign.withAlpha (n.selected ? 1.0f : 0.7f));
             g.drawRoundedRectangle (noteBounds (n).expanded (1.0f, 1.0f), 3.0f, n.selected ? 2.0f : 1.0f);
+        }
+
+        // clones: a dashed outline and a tag, so a copy is never mistaken for (or hidden behind) its original
+        if (n.clone)
+        {
+            juce::Path outline, dashed;
+            outline.addRoundedRectangle (noteBounds (n).expanded (2.0f, 2.0f), 4.0f);
+            const float dashes[] = { 4.0f, 3.0f };
+            juce::PathStrokeType (1.5f).createDashedStroke (dashed, outline, dashes, 2);
+            g.setColour (theme::formant.withAlpha (n.selected ? 1.0f : 0.8f));
+            g.fillPath (dashed);
+            if (x1 - x0 > 30.0f)
+            {
+                g.setFont (juce::FontOptions (9.5f, juce::Font::bold));
+                g.drawText ("clone", juce::Rectangle<float> (x0 + 2.0f, cy + pxPerSemi * 0.5f + 2.0f, 40.0f, 11.0f),
+                            juce::Justification::left, false);
+            }
         }
 
         // raw (unedited) pitch while editing
@@ -1082,9 +1101,14 @@ void NoteEditor::showEditMenu (int noteIndex, juce::Point<float> position)
         m.addItem (6, n.muted ? "Unmute" : "Mute");
         m.addItem (7, "Reset note");
         m.addItem (9, "Clear slide shape", ! n.bend.empty());
-        m.addItem (14, "Clone note (drag the copy to make a harmony)");
-        if (n.clone)
-            m.addItem (15, "Delete clone");
+        juce::PopupMenu cloneMenu;
+        cloneMenu.addItem (20, "Third above (in key)");
+        cloneMenu.addItem (21, "Fifth above (in key)");
+        cloneMenu.addItem (22, "Octave above");
+        cloneMenu.addItem (23, "Octave below");
+        cloneMenu.addItem (24, "Same pitch (then drag it)");
+        m.addSubMenu ("Clone note (for harmonies)", cloneMenu);
+        m.addItem (15, n.clone ? "Delete clone" : "Delete note");
         if (isPolyTake())
             m.addItem (12, "Remove note (not really played)", inAssignMode());
         m.addSeparator();
@@ -1151,20 +1175,41 @@ void NoteEditor::runEditMenuChoice (int choice, int noteIndex, double clickSampl
         case 7: applyToSelection ([] (Note& n) { resetNote (n); }); break;
         case 9: applyToSelection ([] (Note& n) { n.bend.clear(); }); break;
         case 12: deleteSelectedNotes(); break;
-        case 14:
+        case 20: case 21: case 22: case 23: case 24:
+        {
             engine.pushUndo();
-            cloneNote (notes, noteIndex, *analysis);
+            const int ci = cloneNote (notes, noteIndex, *analysis);
+            if (ci >= 0)
+            {
+                auto& c = notes[(size_t) ci];
+                const float from = c.center();
+                const float to = choice == 20 ? state.scale.snap (from + 3.5f)   // major or minor third, whichever is in key
+                               : choice == 21 ? state.scale.snap (from + 7.0f)
+                               : choice == 22 ? from + 12.0f
+                               : choice == 23 ? from - 12.0f
+                                              : from;
+                c.pitchOffset += to - from;
+            }
             commit();
             notifySelection();
             break;
+        }
         case 15:
-            if (! notes[(size_t) noteIndex].clone)
-                break;
+        {
+            // clones go away; a recorded note is silenced and hidden (its place in the take stays, undo brings it back)
             engine.pushUndo();
-            notes.erase (notes.begin() + noteIndex);
+            notes.erase (std::remove_if (notes.begin(), notes.end(), [] (const Note& o) { return o.selected && o.clone; }), notes.end());
+            for (auto& o : notes)
+                if (o.selected)
+                {
+                    o.deleted = o.muted = true;
+                    o.selected = false;
+                }
+            hoverNote = dragNote = -1;
             commit();
             notifySelection();
             break;
+        }
         case 10:
         case 11:
         {
@@ -1391,7 +1436,7 @@ void NoteEditor::mouseDrag (const juce::MouseEvent& e)
         {
             rubberBand = juce::Rectangle<float> (dragStart, e.position);
             for (size_t i = 0; i < notes.size(); ++i)
-                notes[i].selected = dragInitial[i].selected || noteBounds (notes[i]).intersects (rubberBand);
+                notes[i].selected = ! notes[i].deleted && (dragInitial[i].selected || noteBounds (notes[i]).intersects (rubberBand));
             notifySelection();
             repaint();
             return;
@@ -1851,9 +1896,13 @@ bool NoteEditor::keyPressed (const juce::KeyPress& k)
     if (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey)
     {
         auto sel = selectedIndices();
-        int idx = sel.empty() ? 0 : (code == juce::KeyPress::rightKey ? sel.back() + 1 : sel.front() - 1);
-        idx = juce::jlimit (0, (int) notes.size() - 1, idx);
+        const int dir = code == juce::KeyPress::rightKey ? 1 : -1;
+        int idx = sel.empty() ? 0 : (dir > 0 ? sel.back() + 1 : sel.front() - 1);
         if (notes.empty()) return true;
+        idx = juce::jlimit (0, (int) notes.size() - 1, idx);
+        while (notes[(size_t) idx].deleted && idx + dir >= 0 && idx + dir < (int) notes.size())
+            idx += dir; // deleted notes are skipped
+        if (notes[(size_t) idx].deleted) return true;
         for (auto& n : notes) n.selected = false;
         notes[(size_t) idx].selected = true;
         engine.setNotes (notes);

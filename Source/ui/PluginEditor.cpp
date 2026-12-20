@@ -376,6 +376,54 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
                                      { if (safe != nullptr && safe->isShowing()) safe->showTutorial(); });
 }
 
+void NoteForgeEditor::mouseDown (const juce::MouseEvent& e)
+{
+    if (logoArea.contains (e.getPosition()))
+        showLogoMenu();
+}
+
+void NoteForgeEditor::mouseMove (const juce::MouseEvent& e)
+{
+    setMouseCursor (logoArea.contains (e.getPosition()) ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+}
+
+void NoteForgeEditor::showLogoMenu()
+{
+    juce::PopupMenu schemesMenu;
+    for (int i = 0; i < theme::numSchemes; ++i)
+        schemesMenu.addItem (100 + i, theme::schemes[i].name, true, i == theme::currentScheme);
+    juce::PopupMenu m;
+    m.addSectionHeader ("NoteForge");
+    m.addSubMenu ("Colour scheme", schemesMenu);
+    m.addItem (1, "Show the tour (F1)");
+    m.addItem (2, juce::String::fromUTF8 ("\xe2\x99\xa5 Support NoteForge"));
+    const auto screen = localAreaToGlobal (logoArea);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (screen),
+                     [safe = juce::Component::SafePointer<NoteForgeEditor> (this)] (int choice)
+                     {
+                         if (safe == nullptr || choice == 0) return;
+                         if (choice >= 100) safe->setColourScheme (choice - 100);
+                         else if (choice == 1) safe->showTutorial();
+                         else if (choice == 2) juce::URL (noteForgeSupportUrl).launchInDefaultBrowser();
+                     });
+}
+
+void NoteForgeEditor::setColourScheme (int index)
+{
+    using namespace nf::theme;
+    const std::vector<juce::Colour> before { accent, blobSel, assign, formant, record, panelHi, panel, bg, border };
+    applyScheme (index);
+    saveScheme (currentScheme);
+    const std::vector<juce::Colour> after { accent, blobSel, assign, formant, record, panelHi, panel, bg, border };
+    std::vector<std::pair<juce::Colour, juce::Colour>> map;
+    for (size_t i = 0; i < before.size(); ++i)
+        map.push_back ({ before[i], after[i] });
+    lnf.applyColours();
+    recolourTree (*this, map);
+    sendLookAndFeelChange();
+    repaint();
+}
+
 void NoteForgeEditor::showTutorial()
 {
     if (tutorial == nullptr)
@@ -457,7 +505,7 @@ std::vector<nf::TutorialOverlay::Step> NoteForgeEditor::tutorialSteps()
                        { { "1 - 9", "pick a tool (the same key again: back to Main)" },
                          { "Split: click", "cut a note in two" },
                          { "Split: Alt + click", "merge with the next note" },
-                         { "Right-click a note", "split, merge, mute, reset... and Clone note for harmonies" } },
+                         { "Right-click a note", "split, merge, mute, delete... and Clone note for harmonies" } },
                        areaOf (tools) });
         s.push_back ({ "6. Get around",
                        "Play, zoom and scroll without leaving the keyboard.",
@@ -490,7 +538,8 @@ std::vector<nf::TutorialOverlay::Step> NoteForgeEditor::tutorialSteps()
                    { { "Ctrl + Z", "undo" }, { "Ctrl + Y", "redo (or Ctrl + Shift + Z)" } },
                    areaOf ({ &undoButton, &redoButton }) });
     s.push_back ({ "That's it",
-                   "Hover over any button to see what it does. This tour is always here: click ? or press F1.",
+                   "Hover over any button to see what it does. This tour is always here: click ? or press F1.\n\n"
+                   "Not a fan of orange? Click the NoteForge logo to pick another colour scheme.",
                    {}, areaOf ({ &helpButton }) });
     return s;
 }
@@ -916,6 +965,7 @@ void NoteForgeEditor::resized()
     }
     auto logo = row1.removeFromRight (96); // logo, with the tour's ? button at its left
     helpButton.setBounds (logo.removeFromLeft (24).reduced (0, 3));
+    logoArea = logo.withTrimmedLeft (2);
     if (tutorial != nullptr)
         tutorial->setBounds (getLocalBounds());
     supportButton.setBounds (row1.removeFromRight (70));
@@ -933,6 +983,11 @@ void NoteForgeEditor::resized()
     {
         assignButton.setBounds (row2.removeFromRight (52));
         row2.removeFromRight (3);
+    }
+    if (placeButton.isVisible()) // reserved first so a narrow window can't squeeze it out
+    {
+        placeButton.setBounds (row2.removeFromRight (130));
+        row2.removeFromRight (6);
     }
     snapBox.setBounds (row2.removeFromLeft (128));
     row2.removeFromLeft (6);
@@ -956,11 +1011,6 @@ void NoteForgeEditor::resized()
     row2.removeFromLeft (4);
     clearButton.setBounds (row2.removeFromLeft (52));
     row2.removeFromLeft (6);
-    if (placeButton.isVisible())
-    {
-        placeButton.setBounds (row2.removeFromLeft (130));
-        row2.removeFromLeft (8);
-    }
     status.setBounds (row2);
 
     liveView.setBounds (r);

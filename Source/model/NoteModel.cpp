@@ -400,7 +400,7 @@ void stretchNoteEdge (std::vector<Note>& notes, const std::vector<Note>& init, i
 
 bool canCutBetween (const Note& left, const Note& right, int hop)
 {
-    return ! left.clone && ! right.clone && touching (left, right, hop);
+    return ! left.clone && ! right.clone && ! left.deleted && ! right.deleted && touching (left, right, hop);
 }
 
 bool cutBetweenNotes (std::vector<Note>& notes, int idx, const Analysis& a)
@@ -532,7 +532,7 @@ int polyMergePartner (const std::vector<Note>& notes, int idx, const Analysis& a
     for (int j = 0; j < (int) notes.size(); ++j)
     {
         const auto& r = notes[(size_t) j];
-        if (j == idx || ! r.isPoly() || r.clone != l.clone || r.startFrame <= l.startFrame || std::abs (r.origCenter - l.origCenter) >= 0.5f)
+        if (j == idx || ! r.isPoly() || r.clone != l.clone || r.deleted || r.startFrame <= l.startFrame || std::abs (r.origCenter - l.origCenter) >= 0.5f)
             continue;
         const int dist = std::abs (r.startFrame - l.endFrame);
         if (dist <= nearly && dist < bestDist) { best = j; bestDist = dist; }
@@ -547,6 +547,7 @@ bool canMergeWithNext (const std::vector<Note>& notes, int idx, const Analysis& 
     if (notes[(size_t) idx].isPoly())
         return polyMergePartner (notes, idx, a) >= 0;
     return idx + 1 < (int) notes.size() && ! notes[(size_t) idx].clone && ! notes[(size_t) idx + 1].clone
+           && ! notes[(size_t) idx].deleted && ! notes[(size_t) idx + 1].deleted
            && notes[(size_t) idx].endFrame == notes[(size_t) idx + 1].startFrame;
 }
 
@@ -561,7 +562,7 @@ bool mergeWithNext (std::vector<Note>& notes, int idx, const Analysis& a)
         return false;
     auto& l = notes[(size_t) idx];
     const auto& r = notes[(size_t) idx + 1];
-    if (l.endFrame != r.startFrame || l.clone || r.clone)
+    if (l.endFrame != r.startFrame || l.clone || r.clone || l.deleted || r.deleted)
         return false;
     const float displayed = l.center();
     if (! l.bend.empty() || ! r.bend.empty())

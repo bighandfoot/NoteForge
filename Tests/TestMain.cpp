@@ -1052,6 +1052,22 @@ int main()
             eng.renderBlocking();
             const auto rendered = eng.getRenderedCopy();
             check (levelDb (rendered[0], 0.45, 1.35, hz (63)) > levelDb (x, 0.45, 1.35, hz (63)) + 20.0, "engine renders the polyphonic edit", 1.0);
+            {
+                // a clone of a chord note, moved to A4, sounds there while the original stays where it is
+                auto withClone = ens;
+                const int ci = cloneNote (withClone, ee, *eng.getAnalysis());
+                withClone[(size_t) ci].pitchOffset = 5.0f;
+                eng.setNotes (withClone);
+                eng.renderBlocking();
+                const auto cl = eng.getRenderedCopy();
+                const double gain69 = levelDb (cl[0], 0.45, 1.35, hz (69)) - levelDb (rendered[0], 0.45, 1.35, hz (69));
+                const double keep63 = levelDb (cl[0], 0.45, 1.35, hz (63)) - levelDb (rendered[0], 0.45, 1.35, hz (63));
+                check (gain69 > 10.0, "a cloned chord note is heard at its new pitch (dB)", gain69);
+                check (std::abs (keep63) < 1.5, "the original note stays as it was (dB)", keep63);
+                std::fflush (stdout);
+                eng.setNotes (ens);
+                eng.renderBlocking();
+            }
 
             const auto tree = eng.saveState();
             Engine eng2;
@@ -2216,6 +2232,75 @@ int main()
             check (std::abs (out[0] - ref) < 0.01, "  edited audio replaces the clip at the right spot", out[0] - ref);
         }
         tmp.deleteFile();
+
+        // a short, quiet clip followed by silence (the 4 s listen window is mostly silence)
+        {
+            const int len = (int) (1.6 * sr), s0 = (int) (7.3 * sr);
+            std::vector<float> clip (vocal.begin() + s0, vocal.begin() + s0 + len);
+            const int win = (int) (0.05 * sr);
+            double loud = 0, all = 0;
+            for (int s = 0; s + win <= len; s += win)
+            {
+                double e = 0;
+                for (int i = s; i < s + win; ++i) e += (double) clip[(size_t) i] * clip[(size_t) i];
+                loud = std::max (loud, e / win);
+                all += e;
+            }
+            const float g = (float) (0.004 / std::sqrt (loud)); // loudest 50 ms at RMS 0.004: quiet, but clearly there
+            for (auto& v : clip) v *= g;
+            const double avg4 = std::sqrt (all * g * g / (4.0 * sr));
+            check (avg4 < 0.0015, "  short clip averages below the old 'nothing playing' level", avg4);
+
+            const auto shortFile = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("noteforge_short_test.wav");
+            writeWav (shortFile, clip, sr);
+            Engine eng;
+            eng.importAudioFile (shortFile);
+            juce::Thread::sleep (50);
+            check (eng.waitUntilIdle (60000) && eng.hasTake(), "  short clip analysed", eng.hasTake());
+            const auto clipHost = (juce::int64) (2.0 * sr);
+            juce::int64 pos = clipHost; // playback starts right where the clip starts
+            std::vector<float> block (256);
+            for (int b = 0; b < 2000 && ! eng.isSynced(); ++b)
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    const auto k = pos + i - clipHost;
+                    block[(size_t) i] = (k >= 0 && k < len) ? clip[(size_t) k] : 0.0f;
+                }
+                const float* ch[] = { block.data() };
+                eng.feedSync (pos, sr, ch, 1, 256);
+                pos += 256;
+                if (b % 64 == 0) juce::Thread::sleep (5);
+            }
+            for (int w = 0; w < 300 && ! eng.isSynced(); ++w) juce::Thread::sleep (20);
+            check (eng.isSynced() && std::abs ((double) (eng.getTakeStart() - clipHost)) <= 1.0,
+                   "  short quiet clip lines up on its own, error in samples", (double) (eng.getTakeStart() - clipHost));
+
+            // FL loops a song that is only this clip: playback jumps back every 1.85 s, before 4 s are heard
+            for (auto& v : clip) v *= 50.0f; // normal level
+            writeWav (shortFile, clip, sr);
+            Engine looped;
+            looped.importAudioFile (shortFile);
+            juce::Thread::sleep (50);
+            looped.waitUntilIdle (60000);
+            const auto loopLen = (juce::int64) (1.85 * sr);
+            juce::int64 t = 0;
+            for (int b = 0; b < 2000 && ! looped.isSynced(); ++b)
+            {
+                if (t + 256 > loopLen) t = 0; // the song loops back to its start
+                for (int i = 0; i < 256; ++i)
+                    block[(size_t) i] = (t + i < len) ? clip[(size_t) (t + i)] : 0.0f;
+                const float* ch[] = { block.data() };
+                looped.feedSync (t, sr, ch, 1, 256);
+                t += 256;
+                if (b % 64 == 0) juce::Thread::sleep (5);
+            }
+            for (int w = 0; w < 300 && ! looped.isSynced(); ++w) juce::Thread::sleep (20);
+            check (looped.isSynced() && std::abs ((double) looped.getTakeStart()) <= 1.0,
+                   "  clip in a song FL keeps looping lines up, error in samples", (double) looped.getTakeStart());
+            std::fflush (stdout);
+            shortFile.deleteFile();
+        }
     }
 
     std::printf ("== engine state round-trip\n");
@@ -2750,6 +2835,54 @@ int main()
             check (e6.getPolySensitivity() == kPolyDefaultSensitivity && e6.getNotes().size() == c5.size(), "an old polyphonic project keeps all its notes",
                    (double) e6.getNotes().size());
         }
+    }
+
+    std::printf ("== clone note\n");
+    {
+        Engine eng;
+        eng.loadTakeBlocking (x, sr, 0);
+        eng.renderBlocking();
+        const auto plain = eng.getRenderedCopy();
+        auto en = eng.getNotes();
+        const int ci = cloneNote (en, (int) iC, *eng.getAnalysis());
+        eng.setNotes (en);           // like the menu: the clone first, at the same pitch
+        eng.renderBlocking();
+        en[(size_t) ci].pitchOffset = 4.0f;
+        eng.setNotes (en);           // then dragged up: a partial re-render
+        eng.renderBlocking();
+        const auto cloned = eng.getRenderedCopy();
+        const auto& c = en[(size_t) ci];
+        double added = 0.0, ref = 0.0, outside = 0.0;
+        for (size_t i = 0; i < plain[0].size(); ++i)
+        {
+            const double d = (double) cloned[0][i] - plain[0][i];
+            if ((double) i >= c.outStart && (double) i < c.outEnd) { added += d * d; ref += (double) plain[0][i] * plain[0][i]; }
+            else if ((double) i < c.outStart - 0.15 * sr || (double) i > c.outEnd + 0.15 * sr) outside += d * d;
+        }
+        check (added > 0.2 * ref, "a cloned note is heard where it sits (added energy ratio)", added / juce::jmax (1.0e-12, ref));
+        check (outside < 1.0e-6 * juce::jmax (1.0e-12, ref), "a clone changes nothing away from it", outside);
+
+        // deleting the original (right-click > Delete note) silences it; its clone still sounds
+        auto del = en;
+        del[(size_t) iC].deleted = del[(size_t) iC].muted = true;
+        eng.setNotes (del);
+        eng.renderBlocking();
+        const auto afterDel = eng.getRenderedCopy();
+        const auto& o = del[(size_t) iC];
+        double origLeft = 0.0, cloneLeft = 0.0;
+        for (size_t i = 0; i < afterDel[0].size(); ++i)
+            if ((double) i >= o.outStart + 0.03 * sr && (double) i < o.outEnd - 0.03 * sr)
+            {
+                origLeft += (double) afterDel[0][i] * afterDel[0][i];
+                cloneLeft += (double) cloned[0][i] * cloned[0][i];
+            }
+        Engine reloaded;
+        reloaded.loadState (eng.saveState());
+        const auto rn = reloaded.getNotes();
+        const bool keptFlags = rn.size() == del.size() && rn[(size_t) iC].deleted && rn.back().clone;
+        check (keptFlags, "clones and deleted notes are saved with the project", (double) rn.size());
+        check (origLeft > 0.1 * cloneLeft && origLeft < 0.9 * cloneLeft, "a deleted note is silent, its clone still sounds (energy ratio)", origLeft / juce::jmax (1.0e-12, cloneLeft));
+        std::fflush (stdout);
     }
 
 #if NOTEFORGE_UI_SNAPSHOT

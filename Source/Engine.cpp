@@ -53,7 +53,7 @@ namespace
         return a.startFrame == b.startFrame && a.endFrame == b.endFrame && a.pitchOffset == b.pitchOffset
                && a.modScale == b.modScale && a.driftScale == b.driftScale && a.formant == b.formant
                && a.gainDb == b.gainDb && a.muted == b.muted && a.outStart == b.outStart && a.outEnd == b.outEnd
-               && a.bend == b.bend && a.origCenter == b.origCenter && a.polyMidi == b.polyMidi && a.clone == b.clone;
+               && a.bend == b.bend && a.origCenter == b.origCenter && a.polyMidi == b.polyMidi && a.clone == b.clone && a.deleted == b.deleted;
     }
 
     // 4-point Catmull-Rom interpolation (used when the host rate differs from the take's rate)
@@ -603,7 +603,7 @@ bool Engine::hasNoteEdits() const
     const juce::ScopedLock sl (modelLock);
     for (const auto& n : notes)
         if (n.pitchOffset != 0.0f || n.modScale != 1.0f || n.driftScale != 1.0f || n.formant != 0.0f || n.gainDb != 0.0f
-            || n.muted || ! n.bend.empty() || n.outStart != n.inStart (analysis ? analysis->hop : 256)
+            || n.muted || n.clone || n.deleted || ! n.bend.empty() || n.outStart != n.inStart (analysis ? analysis->hop : 256)
             || n.outEnd != n.inEnd (analysis ? analysis->hop : 256))
             return true;
     // polyphonic notes may also have been added, removed or re-assigned
@@ -1241,6 +1241,7 @@ juce::ValueTree Engine::saveState() const
         c.setProperty ("gd", n.gainDb, nullptr);
         c.setProperty ("mu", n.muted, nullptr);
         if (n.clone) c.setProperty ("cl", true, nullptr);
+        if (n.deleted) c.setProperty ("dl", true, nullptr);
         c.setProperty ("os", n.outStart, nullptr);
         c.setProperty ("oe", n.outEnd, nullptr);
         if (! n.bend.empty())
@@ -1397,6 +1398,7 @@ void Engine::loadState (const juce::ValueTree& t)
             n.gainDb = c["gd"];
             n.muted = c["mu"];
             n.clone = c.getProperty ("cl", false);
+            n.deleted = c.getProperty ("dl", false);
             n.outStart = c["os"];
             n.outEnd = c["oe"];
             if (c.hasProperty ("bd"))
@@ -1556,6 +1558,15 @@ void Engine::feedSync (juce::int64 hostPos, double hostRate, const float* const*
     inSyncFeed = true; // set before checking the flags so resetSyncBuffer() can wait for us
     if (syncWanted.load() && ! syncReady.load() && numCh > 0 && ! syncBuffer.empty())
     {
+        if (hostPos != syncNext.load() && syncCount.load() >= (int) (0.75 * hostRate))
+        {
+            // playback jumped (e.g. FL looping a song shorter than the 4 s we listen for):
+            // match what was heard so far instead of throwing it away
+            syncReady = true;
+            notify();
+            inSyncFeed = false;
+            return;
+        }
         if (hostPos != syncNext.load())
         {
             // playback started or jumped: start listening again from here
@@ -1591,9 +1602,17 @@ void Engine::doSync()
     const juce::int64 hostStart = syncStart.load();
     std::vector<float> chunk (syncBuffer.begin(), syncBuffer.begin() + count);
 
-    double e = 0;
-    for (float v : chunk) e += (double) v * v;
-    if (count == 0 || std::sqrt (e / count) < 0.0015) // nothing audible yet (e.g. intro before the vocal)
+    // loudest 50 ms, not the average: a short clip followed by silence must still count as heard
+    double loudest = 0;
+    const int win = juce::jmax (1, (int) (0.05 * hostRate));
+    for (int s = 0; s < count; s += win)
+    {
+        double e = 0;
+        const int end = juce::jmin (count, s + win);
+        for (int i = s; i < end; ++i) e += (double) chunk[(size_t) i] * chunk[(size_t) i];
+        loudest = juce::jmax (loudest, e / (end - s));
+    }
+    if (count == 0 || std::sqrt (loudest) < 0.003) // nothing audible yet (e.g. intro before the vocal)
     {
         syncCount = 0; syncNext = -1; syncReady = false;
         return;
