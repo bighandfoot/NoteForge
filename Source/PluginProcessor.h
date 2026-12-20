@@ -41,6 +41,7 @@ public:
     bool isLowLatency() const { return engineParam->load() < 0.5f; }
     nf::Scale currentScale() const;
     unsigned getNoteMask() const;
+    float getTuningCents() const { return tuningParam->load(); } // reference tuning, cents from A4 = 440 Hz
     void setNoteMask (unsigned mask);          // message thread
     void setPreset (int root, int type);       // key + scale + matching note mask
     double getCurrentSampleRate() const noexcept { return currentRate.load(); }
@@ -53,6 +54,8 @@ public:
     void playNote (int midi, bool on);
 
     static float lowestHzForRange (int range);
+    // Text typed for the reference tuning ("432 Hz", "-31.8 c", ...) -> cents from A4 = 440 Hz.
+    static float parseTuningText (const juce::String& text);
     static juce::StringArray rangeNames();
 
     std::atomic<juce::int64> heardPosition { -1 }; // host timeline sample currently audible
@@ -104,6 +107,7 @@ private:
     std::atomic<float>* mixParam = nullptr;
     std::atomic<float>* engineParam = nullptr;
     std::atomic<float>* bypassParam = nullptr;
+    std::atomic<float>* tuningParam = nullptr;
     std::array<std::atomic<float>*, 12> noteParams {};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NoteForgeProcessor)

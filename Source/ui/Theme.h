@@ -21,6 +21,7 @@ inline const juce::Colour accent    { 0xffff9f43 };
 inline const juce::Colour record    { 0xffe5484d };
 inline const juce::Colour formant   { 0xffb287ff };
 inline const juce::Colour playhead  { 0xffff5a5f };
+inline const juce::Colour assign    { 0xff7fe08a }; // note assignment mode (correcting what was detected)
 
 class LookAndFeel : public juce::LookAndFeel_V4
 {
@@ -69,7 +70,7 @@ public:
     void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
                            float startAngle, float endAngle, juce::Slider& s) override
     {
-        const auto bounds = juce::Rectangle<int> (x, y, w, h).toFloat().reduced (6.0f);
+        const auto bounds = juce::Rectangle<int> (x, y, w, h).toFloat().reduced (juce::jmin (w, h) < 40 ? 2.0f : 6.0f); // small toolbar knobs need the room
         const float radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
         const auto c = bounds.getCentre();
         const bool hot = s.isMouseOverOrDragging() && s.isEnabled();

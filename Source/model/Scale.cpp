@@ -49,6 +49,8 @@ bool Scale::contains (int midiNote) const
 
 float Scale::snap (float midi) const
 {
+    const float off = refOffset();
+    midi -= off; // work in note numbers of the reference tuning
     const int base = (int) std::floor (midi);
     float best = (float) std::lround (midi);
     float bestDist = std::numeric_limits<float>::max();
@@ -63,7 +65,7 @@ float Scale::snap (float midi) const
             best = (float) n;
         }
     }
-    return best;
+    return best + off;
 }
 
 int Scale::step (int midiNote, int direction) const
@@ -87,6 +89,9 @@ std::string midiToName (float midi)
 
 float hzToMidi (float hz) { return 69.0f + 12.0f * std::log2 (hz / 440.0f); }
 float midiToHz (float midi) { return 440.0f * std::exp2 ((midi - 69.0f) / 12.0f); }
+
+float refCentsToHz (float cents) { return 440.0f * std::exp2 (cents / 1200.0f); }
+float refHzToCents (float hz) { return hz > 0.0f ? 1200.0f * std::log2 (hz / 440.0f) : 0.0f; }
 
 Scale estimateKey (const std::vector<std::pair<float, float>>& pitchWeights)
 {

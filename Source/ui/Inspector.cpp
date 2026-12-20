@@ -94,12 +94,13 @@ void Inspector::update()
         return;
     }
     const auto& n = notes[(size_t) sel.front()];
-    const int cents = (int) std::lround ((n.center() - std::round (n.center())) * 100.0f);
-    title.setText (juce::String (midiToName (n.center())) + (cents == 0 ? "" : juce::String (cents > 0 ? " +" : " ") + juce::String (cents) + "c"),
+    const auto& sc = editor.getScale(); // names and cents are relative to the reference tuning
+    const int cents = (int) std::lround (sc.centsOff (n.center()));
+    title.setText (juce::String (midiToName ((float) sc.noteNumber (n.center()))) + (cents == 0 ? "" : juce::String (cents > 0 ? " +" : " ") + juce::String (cents) + "c"),
                    juce::dontSendNotification);
     detail.setText (sel.size() > 1 ? juce::String (sel.size()) + " notes selected"
-                                   : "originally " + juce::String (midiToName (n.origCenter))
-                                         + juce::String::formatted (" %+d c", (int) std::lround ((n.origCenter - std::round (n.origCenter)) * 100.0f))
+                                   : "originally " + juce::String (midiToName ((float) sc.noteNumber (n.origCenter)))
+                                         + juce::String::formatted (" %+d c", (int) std::lround (sc.centsOff (n.origCenter)))
                                          + (n.muted ? "  (muted)" : ""),
                     juce::dontSendNotification);
 }

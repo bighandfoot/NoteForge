@@ -18,6 +18,7 @@ NoteForgeProcessor::NoteForgeProcessor()
     mixParam = params.getRawParameterValue ("mix");
     engineParam = params.getRawParameterValue ("liveEngine");
     bypassParam = params.getRawParameterValue ("liveBypass");
+    tuningParam = params.getRawParameterValue ("tuning");
     for (int i = 0; i < 12; ++i)
         noteParams[(size_t) i] = params.getRawParameterValue ("note" + juce::String (i));
     startTimerHz (10);
@@ -67,6 +68,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout NoteForgeProcessor::createLa
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "transpose", 1 }, "Transpose",
                                                   NormalisableRange<float> (-12.0f, 12.0f, 1.0f), 0.0f,
                                                   AudioParameterFloatAttributes().withLabel ("st")));
+    // Reference tuning: where the notes everything is tuned to sit, as cents from A4 = 440 Hz (432 Hz = -31.77 c).
+    // Stored in cents; the plugin can show it in Hz instead.
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "tuning", 5 }, "Reference Tuning",
+                                                  NormalisableRange<float> (nf::minRefCents, nf::maxRefCents, 0.01f), 0.0f,
+                                                  AudioParameterFloatAttributes()
+                                                      .withLabel ("c")
+                                                      .withStringFromValueFunction ([] (float c, int)
+                                                      {
+                                                          return String::formatted ("%+.1f c (A4 = %.2f Hz)", c, nf::refCentsToHz (c));
+                                                      })
+                                                      .withValueFromStringFunction ([] (const String& t) { return parseTuningText (t); })));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "mix", 1 }, "Mix",
                                                   NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f,
                                                   AudioParameterFloatAttributes().withLabel ("%")));
@@ -93,7 +105,20 @@ unsigned NoteForgeProcessor::getNoteMask() const
 
 nf::Scale NoteForgeProcessor::currentScale() const
 {
-    return { (int) keyParam->load(), (int) scaleParam->load(), getNoteMask() };
+    return { (int) keyParam->load(), (int) scaleParam->load(), getNoteMask(), tuningParam->load() };
+}
+
+float NoteForgeProcessor::parseTuningText (const juce::String& text)
+{
+    // "432", "432 Hz", "A=432" -> Hz;  "-31.8", "-31.8 c", "+8 cents" -> cents.
+    // A bare number is taken as Hz when it can only be a frequency (above 200).
+    auto t = text.trim().toLowerCase().replaceCharacter (',', '.');
+    if (t.startsWith ("a4")) t = t.substring (2);
+    else if (t.startsWith ("a")) t = t.substring (1);
+    t = t.trimCharactersAtStart (" =:");
+    const float v = t.getFloatValue();
+    const bool hz = t.contains ("hz") || std::abs (v) > 200.0f;
+    return juce::jlimit (nf::minRefCents, nf::maxRefCents, hz ? nf::refHzToCents (v) : v);
 }
 
 void NoteForgeProcessor::setNoteMask (unsigned mask)
@@ -189,6 +214,7 @@ void NoteForgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
             if (e > 0) piano.noteOn (e - 1); else piano.noteOff (-e - 1);
         }
     };
+    piano.setTuningCents (tuningParam->load()); // so the keys you click sound at the reference tuning
     handle (scope.startIndex1, scope.blockSize1);
     handle (scope.startIndex2, scope.blockSize2);
     if (piano.isActive())

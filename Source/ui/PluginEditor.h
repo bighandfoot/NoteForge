@@ -7,6 +7,10 @@
 #include "ui/Theme.h"
 #include "ui/Widgets.h"
 #include "ui/FlBridge.h"
+#include "ui/Tutorial.h"
+
+// Where the Support button sends people. Change this one line to point at Ko-fi, Gumroad, Patreon, etc.
+inline constexpr const char* noteForgeSupportUrl = "https://ko-fi.com/bighandfoot";
 
 class NoteForgeEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer
 {
@@ -58,7 +62,28 @@ private:
     juce::ComboBox snapBox, keyBox, scaleBox;
     juce::Label snapLabel, keyLabel, status;
 
+    // note detection algorithm: melodic (one voice) or polyphonic (chords)
+    juce::ComboBox algorithmBox;
+    juce::TextButton assignButton { "Assign" }; // note assignment mode (polyphonic takes)
+    void chooseAlgorithm (int id); // 1 melodic, 2 polyphonic, 3 polyphonic for dense chords
+    int algorithmId() const;
+    void updatePolyControls();
+
+    // reference tuning (A4 = 440 Hz by default), shown in Hz or cents
+    nf::ParamSlider tuningKnob { juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxRight };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tuningAttach;
+    bool tuningInHz() const;
+    bool tuningShownInHz = true; // what the knob's text currently uses (a loaded project may change the preference)
+    void setupTuningKnob();
+
     juce::TextButton importButton { "Import..." }, placeButton { "Place at playhead" }, linkButton { "FL link" };
+    juce::TextButton supportButton;   // opens the page where people can support NoteForge
+
+    // guided tour: opens by itself the first time NoteForge is used on this computer, then with ? or F1
+    juce::TextButton helpButton { "?" };
+    std::unique_ptr<nf::TutorialOverlay> tutorial;
+    void showTutorial();
+    std::vector<nf::TutorialOverlay::Step> tutorialSteps();
     nf::FlBridge bridge;
     void showLinkHelp();
     std::unique_ptr<juce::FileChooser> chooser;

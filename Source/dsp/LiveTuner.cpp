@@ -184,13 +184,16 @@ void LiveTuner::analyseFrames()
 
 float LiveTuner::targetShift (float detected, const Params& p)
 {
+    // currentTarget is a note number of the reference tuning; its pitch is currentTarget + off
+    const float off = p.scale.refOffset();
     const float nearest = p.scale.snap (detected);
-    if (currentTarget < -100 || std::abs (detected - (float) currentTarget) > 1.5f)
-        currentTarget = (int) nearest;
-    else if ((int) nearest != currentTarget
-             && std::abs (detected - nearest) + 0.15f < std::abs (detected - (float) currentTarget))
-        currentTarget = (int) nearest;
-    return ((float) currentTarget - detected) * p.amount + p.transpose;
+    const int nearestNote = (int) std::lround (nearest - off);
+    if (currentTarget < -100 || std::abs (detected - ((float) currentTarget + off)) > 1.5f)
+        currentTarget = nearestNote;
+    else if (nearestNote != currentTarget
+             && std::abs (detected - nearest) + 0.15f < std::abs (detected - ((float) currentTarget + off)))
+        currentTarget = nearestNote;
+    return ((float) currentTarget + off - detected) * p.amount + p.transpose;
 }
 
 void LiveTuner::pushHistory (float detected, float corrected)

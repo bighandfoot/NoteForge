@@ -243,15 +243,17 @@ void LiveView::paintGraph (juce::Graphics& g)
     viewTop = top;
     const float rowH = r.getHeight() / span;
     auto yFor = [&] (float m) { return r.getY() + (top - m) / span * r.getHeight(); };
-    const int sung = voicedNow ? (int) std::lround (in.back()) : -1000;
-    const int target = (voicedNow && out.back() > 0.0f) ? (int) std::lround (out.back()) : -1000; // none while bypassed
+    // lanes and keys are centred on the notes of the reference tuning
+    const float off = scale.refOffset();
+    const int sung = voicedNow ? scale.noteNumber (in.back()) : -1000;
+    const int target = (voicedNow && out.back() > 0.0f) ? scale.noteNumber (out.back()) : -1000; // none while bypassed
 
     juce::Graphics::ScopedSaveState ss (g);
     g.reduceClipRegion (keyArea.getUnion (graphArea));
 
-    for (int m = (int) std::floor (top - span) - 1; m <= (int) std::ceil (top) + 1; ++m)
+    for (int m = (int) std::floor (top - span - off) - 1; m <= (int) std::ceil (top - off) + 1; ++m)
     {
-        const float y0 = yFor ((float) m + 0.5f), y1 = yFor ((float) m - 0.5f);
+        const float y0 = yFor ((float) m + off + 0.5f), y1 = yFor ((float) m + off - 0.5f);
         const bool inScale = scale.contains (m);
 
         // lane
@@ -348,12 +350,13 @@ void LiveView::paintMeter (juce::Graphics& g)
 
     g.setColour (voicedNow ? theme::text : theme::textDim);
     g.setFont (juce::FontOptions (40.0f, juce::Font::bold));
+    const auto scale = getScale(); // note names follow the reference tuning
     const float shown = out.back() > 0.0f ? out.back() : in.back();
-    const juce::String noteName = voicedNow ? juce::String (midiToName (shown)) : juce::String ("--");
+    const juce::String noteName = voicedNow ? juce::String (midiToName ((float) scale.noteNumber (shown))) : juce::String ("--");
     g.drawText (noteName, m.removeFromTop (52.0f), juce::Justification::centred);
     g.setFont (juce::FontOptions (12.0f));
     g.setColour (theme::textDim);
-    g.drawText (voicedNow ? "you're singing " + juce::String (midiToName (in.back()))
+    g.drawText (voicedNow ? "you're singing " + juce::String (midiToName ((float) scale.noteNumber (in.back())))
                                 + juce::String::formatted (" %+d c", (int) std::lround (meterCents))
                           : juce::String ("waiting for a voice..."),
                 m.removeFromTop (18.0f), juce::Justification::centred);
@@ -382,7 +385,7 @@ void LiveView::paintMeter (juce::Graphics& g)
 int LiveView::keyMidiAt (float y) const
 {
     const auto r = graphArea.toFloat();
-    return (int) std::lround (viewTop - (y - r.getY()) / r.getHeight() * viewSpan);
+    return getScale().noteNumber (viewTop - (y - r.getY()) / r.getHeight() * viewSpan);
 }
 
 void LiveView::mouseDown (const juce::MouseEvent& e)

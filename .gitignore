@@ -10,6 +10,7 @@ dist/
 # test results and private recordings - never commit these
 test-out/
 real-vocals/
+demo/
 samples/
 *.wav
 *.aif

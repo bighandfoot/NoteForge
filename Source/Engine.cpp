@@ -1,6 +1,8 @@
 #include "Engine.h"
 #include "dsp/Align.h"
 #include "dsp/PitchDetector.h"
+#include "dsp/Poly.h"
+#include "dsp/PolyAssign.h"
 #include "dsp/Renderer.h"
 
 namespace nf
@@ -36,12 +38,22 @@ namespace
         return out;
     }
 
+    // A saved polyphonic note's own pitch and level curves and its detection confidence.
+    void readPolyCurves (const juce::ValueTree& c, Note& n)
+    {
+        n.polyMidi = fromBlock<float> (c["pm"]);
+        n.polyAmp = fromBlock<float> (c["pa"]);
+        if ((int) n.polyMidi.size() != n.endFrame - n.startFrame) n.polyMidi.assign ((size_t) juce::jmax (1, n.endFrame - n.startFrame), n.origCenter);
+        if (n.polyAmp.size() != n.polyMidi.size()) n.polyAmp.assign (n.polyMidi.size(), 0.5f);
+        n.polyConf = c.getProperty ("pc", 1.0f);
+    }
+
     bool sameEdit (const Note& a, const Note& b)
     {
         return a.startFrame == b.startFrame && a.endFrame == b.endFrame && a.pitchOffset == b.pitchOffset
                && a.modScale == b.modScale && a.driftScale == b.driftScale && a.formant == b.formant
                && a.gainDb == b.gainDb && a.muted == b.muted && a.outStart == b.outStart && a.outEnd == b.outEnd
-               && a.bend == b.bend;
+               && a.bend == b.bend && a.origCenter == b.origCenter && a.polyMidi == b.polyMidi && a.clone == b.clone;
     }
 
     // 4-point Catmull-Rom interpolation (used when the host rate differs from the take's rate)
@@ -362,6 +374,19 @@ void Engine::setNotes (std::vector<Note> n)
 {
     {
         const juce::ScopedLock sl (modelLock);
+        if (analysis != nullptr && analysis->poly && ! candidates.notes.empty())
+        {
+            // a candidate none of whose notes is left was deleted (or merged into another note): it must not come
+            // back when the sensitivity changes. The halves of a split note share their candidate.
+            std::vector<uint8_t> before (candidates.notes.size(), 0), after (candidates.notes.size(), 0);
+            for (const auto& o : notes)
+                if (juce::isPositiveAndBelow (o.polyId, (int) before.size())) before[(size_t) o.polyId] = 1;
+            for (const auto& o : n)
+                if (juce::isPositiveAndBelow (o.polyId, (int) after.size())) after[(size_t) o.polyId] = 1;
+            for (size_t i = 0; i < before.size(); ++i)
+                if (before[i] && ! after[i])
+                    candidates.deleted.insert ((int) i);
+        }
         notes = std::move (n);
     }
     ++editVersion;
@@ -373,7 +398,7 @@ void Engine::setNotes (std::vector<Note> n)
 void Engine::pushUndo()
 {
     const juce::ScopedLock sl (modelLock);
-    undoStack.push_back (notes);
+    undoStack.push_back ({ notes, candidates.deleted, polySensitivity });
     if (undoStack.size() > 200)
         undoStack.erase (undoStack.begin());
     redoStack.clear();
@@ -384,33 +409,71 @@ bool Engine::canRedo() const { const juce::ScopedLock sl (modelLock); return ! r
 
 bool Engine::undo()
 {
-    std::vector<Note> n;
+    ModelSnapshot s;
     {
         const juce::ScopedLock sl (modelLock);
         if (undoStack.empty())
             return false;
-        redoStack.push_back (notes);
-        n = std::move (undoStack.back());
+        redoStack.push_back ({ notes, candidates.deleted, polySensitivity });
+        s = std::move (undoStack.back());
         undoStack.pop_back();
     }
-    setNotes (std::move (n));
+    restoreSnapshot (std::move (s));
     return true;
 }
 
 bool Engine::redo()
 {
-    std::vector<Note> n;
+    ModelSnapshot s;
     {
         const juce::ScopedLock sl (modelLock);
         if (redoStack.empty())
             return false;
-        undoStack.push_back (notes);
-        n = std::move (redoStack.back());
+        undoStack.push_back ({ notes, candidates.deleted, polySensitivity });
+        s = std::move (redoStack.back());
         redoStack.pop_back();
     }
-    setNotes (std::move (n));
+    restoreSnapshot (std::move (s));
     return true;
 }
+
+void Engine::restoreSnapshot (ModelSnapshot s)
+{
+    {
+        // not through setNotes: a note that undo takes away was not deleted by the user
+        const juce::ScopedLock sl (modelLock);
+        notes = std::move (s.notes);
+        candidates.deleted = std::move (s.deleted);
+        polySensitivity = s.sensitivity;
+    }
+    ++editVersion;
+    ++modelVersion;
+    lastEditMs = juce::Time::getMillisecondCounter();
+    notify();
+}
+
+void Engine::setPolySensitivity (float s)
+{
+    s = juce::jlimit (0.0f, 1.0f, s);
+    {
+        const juce::ScopedLock sl (modelLock);
+        if (s == polySensitivity)
+            return;
+        polySensitivity = s;
+        if (analysis == nullptr || ! analysis->poly)
+            return; // remembered for the next polyphonic take
+        notes = polyVisibleNotes (candidates.notes, notes, candidates.deleted, s, analysis->hop);
+    }
+    // only unedited notes appear or disappear, and those render as recorded: the audio does not change
+    ++editVersion;
+    ++modelVersion;
+    lastEditMs = juce::Time::getMillisecondCounter();
+    notify();
+}
+
+float Engine::getPolySensitivity() const { const juce::ScopedLock sl (modelLock); return polySensitivity; }
+std::vector<Note> Engine::getPolyCandidates() const { const juce::ScopedLock sl (modelLock); return candidates.notes; }
+std::set<int> Engine::getDeletedCandidates() const { const juce::ScopedLock sl (modelLock); return candidates.deleted; }
 
 void Engine::clearTake()
 {
@@ -419,6 +482,7 @@ void Engine::clearTake()
         const juce::ScopedLock sl (modelLock);
         analysis.reset();
         notes.clear();
+        candidates = {};
         undoStack.clear();
         redoStack.clear();
     }
@@ -469,6 +533,8 @@ void Engine::run()
             doAnalysis();
         if (importPending.load())
             doImport();
+        if (reanalysePending.load())
+            doReanalysis();
         if (resyncing.load() && ! inputElsewhere.load())
         {
             // the recording is back where we expected it
@@ -511,6 +577,90 @@ std::vector<float> Engine::monoMix (const std::vector<std::vector<float>>& ch)
     return m;
 }
 
+AnalysisResult Engine::analyse (const std::vector<float>& mono, double rate, bool reportProgress)
+{
+    auto* prog = reportProgress ? &progress : nullptr;
+    auto* cancel = reportProgress ? &cancelAnalysis : nullptr;
+    return polyMode.load() ? analyzePolyphonic (mono.data(), (int) mono.size(), rate, prog, cancel)
+                           : analyzeTake (mono.data(), (int) mono.size(), rate, prog, cancel);
+}
+
+void Engine::setPolyphonic (bool poly)
+{
+    if (polyMode.load() == poly)
+        return;
+    polyMode = poly;
+    if (hasTake())
+    {
+        reanalysePending = true;
+        notify();
+    }
+    ++modelVersion;
+}
+
+bool Engine::hasNoteEdits() const
+{
+    const juce::ScopedLock sl (modelLock);
+    for (const auto& n : notes)
+        if (n.pitchOffset != 0.0f || n.modScale != 1.0f || n.driftScale != 1.0f || n.formant != 0.0f || n.gainDb != 0.0f
+            || n.muted || ! n.bend.empty() || n.outStart != n.inStart (analysis ? analysis->hop : 256)
+            || n.outEnd != n.inEnd (analysis ? analysis->hop : 256))
+            return true;
+    // polyphonic notes may also have been added, removed or re-assigned
+    return analysis != nullptr && analysis->poly && ! undoStack.empty();
+}
+
+int Engine::addPolyNote (double startSample, double endSample, float midi)
+{
+    const auto a = getAnalysis();
+    if (a == nullptr || ! a->poly || startSample < 0.0 || startSample >= a->numSamples)
+        return -1;
+    auto current = getNotes();
+
+    // the audio around the new note: enough to follow it to its end and to measure its neighbours' levels
+    const double rate = a->sampleRate;
+    const int s0 = juce::jmax (0, (int) (startSample - 8.0 * rate));
+    const int s1 = juce::jmin (a->numSamples, (int) (juce::jmax (startSample + 4.5 * rate, endSample) + 8.0 * rate));
+    std::vector<float> seg;
+    {
+        const juce::ScopedLock work (workLock);
+        if (take.empty() || (int) take[0].size() < s1)
+            return -1;
+        seg.assign ((size_t) (s1 - s0), 0.0f);
+        const float g = 1.0f / (float) take.size();
+        for (auto& ch : take)
+            for (int i = s0; i < s1; ++i)
+                seg[(size_t) (i - s0)] += ch[(size_t) i] * g;
+    }
+    auto n = makePolyNote ({ seg.data(), s0, (int) seg.size() }, *a, current, startSample, endSample, midi);
+    if (n.endFrame - n.startFrame < 2)
+        return -1;
+    pushUndo();
+    for (auto& o : current) o.selected = false;
+    n.selected = true;
+    const int idx = insertSorted (current, std::move (n));
+    setNotes (std::move (current));
+    return idx;
+}
+
+void Engine::doReanalysis()
+{
+    reanalysePending = false;
+    if (take.empty())
+        return;
+    analysing = true;
+    progress = 0.0f;
+    cancelAnalysis = false;
+    auto audio = take;
+    const double rate = takeRate.load();
+    const auto mono = monoMix (audio);
+    auto result = analyse (mono, rate);
+    if (! cancelAnalysis.load() && ! reanalysePending.load())
+        installTake (std::move (audio), rate, takeStart.load(), std::move (result));
+    analysing = false;
+    ++modelVersion;
+}
+
 void Engine::doAnalysis()
 {
     analysing = true;
@@ -547,12 +697,57 @@ void Engine::doAnalysis()
         if (! merge)
         {
             auto mono = monoMix (cap);
-            auto result = analyzeTake (mono.data(), (int) mono.size(), rate, &progress, &cancelAnalysis);
+            auto result = analyse (mono, rate);
             if (! cancelAnalysis.load())
             {
                 syncWanted = false;
                 synced = true; // recorded takes know their timeline position
                 installTake (std::move (cap), rate, c0, std::move (result));
+            }
+        }
+        else if (polyMode.load() || old->poly)
+        {
+            // ---- polyphonic: splice the audio in, re-detect everything, keep edits on notes outside the new part ----
+            const int hop = old->hop;
+            const juce::int64 t0 = takeStart.load();
+            const int oldLen = takeLength.load();
+            juce::int64 newStart = t0;
+            if (c0 < t0)
+                newStart = t0 - ((t0 - c0 + hop - 1) / hop) * hop;
+            const juce::int64 newEnd = juce::jmax (t0 + oldLen, c0 + capLen);
+            const int newLen = (int) (newEnd - newStart);
+            const int numCh = (int) juce::jmax (take.size(), cap.size());
+            std::vector<std::vector<float>> merged ((size_t) numCh, std::vector<float> ((size_t) newLen, 0.0f));
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                const auto& o = take[(size_t) juce::jmin (ch, (int) take.size() - 1)];
+                std::copy (o.begin(), o.end(), merged[(size_t) ch].begin() + (t0 - newStart));
+                const auto& c = cap[(size_t) juce::jmin (ch, (int) cap.size() - 1)];
+                std::copy (c.begin(), c.end(), merged[(size_t) ch].begin() + (c0 - newStart));
+            }
+            auto r = analyse (monoMix (merged), rate);
+            if (! cancelAnalysis.load())
+            {
+                const int frameOffset = (int) ((t0 - newStart) / hop);
+                const double capStartIn = (double) (c0 - newStart), capEndIn = capStartIn + capLen;
+                for (auto& nn : r.notes)
+                    for (auto& on : oldNotes)
+                    {
+                        const int s = on.startFrame + frameOffset, e = on.endFrame + frameOffset;
+                        if ((double) e * hop > capStartIn && (double) s * hop < capEndIn)
+                            continue; // this part was re-recorded
+                        if (std::abs (s - nn.startFrame) > 3 || std::abs (on.origCenter - nn.origCenter) > 0.3f)
+                            continue;
+                        nn.pitchOffset = on.pitchOffset;
+                        nn.modScale = on.modScale;
+                        nn.driftScale = on.driftScale;
+                        nn.gainDb = on.gainDb;
+                        nn.muted = on.muted;
+                        if ((int) on.bend.size() == nn.endFrame - nn.startFrame) nn.bend = on.bend;
+                        break;
+                    }
+                syncWanted = false;
+                installTake (std::move (merged), rate, newStart, std::move (r));
             }
         }
         else
@@ -659,7 +854,8 @@ void Engine::doAnalysis()
     analysing = false;
 }
 
-void Engine::installTake (std::vector<std::vector<float>> audio, double sr, juce::int64 start, AnalysisResult result, bool keepUndo)
+void Engine::installTake (std::vector<std::vector<float>> audio, double sr, juce::int64 start, AnalysisResult result,
+                          bool keepUndo, const PolyCandidates* restored)
 {
     const juce::ScopedLock work (workLock);
     auto frontCopy = audio;
@@ -667,7 +863,39 @@ void Engine::installTake (std::vector<std::vector<float>> audio, double sr, juce
     {
         const juce::ScopedLock sl (modelLock);
         analysis = std::make_shared<const Analysis> (std::move (result.analysis));
-        notes = std::move (result.notes);
+        if (restored != nullptr)
+        {
+            candidates = *restored;
+            notes = std::move (result.notes);
+        }
+        else if (analysis->poly)
+        {
+            // everything the analysis found is a candidate; the sensitivity picks what is shown. Notes that
+            // carry edits (kept from before a re-recording) are shown anyway, the candidates stay unedited.
+            candidates = {};
+            for (size_t i = 0; i < result.notes.size(); ++i)
+            {
+                auto& n = result.notes[i];
+                n.polyId = (int) i;
+                Note c;
+                c.startFrame = n.startFrame;
+                c.endFrame = n.endFrame;
+                c.origCenter = n.origCenter;
+                c.polyMidi = n.polyMidi;
+                c.polyAmp = n.polyAmp;
+                c.polyConf = n.polyConf;
+                c.polyId = n.polyId;
+                c.outStart = c.inStart (analysis->hop);
+                c.outEnd = c.inEnd (analysis->hop);
+                candidates.notes.push_back (std::move (c));
+            }
+            notes = polyVisibleNotes (candidates.notes, result.notes, {}, polySensitivity, analysis->hop);
+        }
+        else
+        {
+            candidates = {};
+            notes = std::move (result.notes);
+        }
         if (! keepUndo)
         {
             undoStack.clear();
@@ -716,35 +944,79 @@ void Engine::doRender()
     }
 
     const int len = takeLength.load();
+    // Clones are rendered on their own and added on top of the take; the take itself is rendered without them.
+    const auto mainNow = withoutClones (n), mainBefore = withoutClones (renderedNotes);
+    std::vector<Note> clonesNow, clonesBefore;
+    for (const auto& x : n) if (x.clone) clonesNow.push_back (x);
+    for (const auto& x : renderedNotes) if (x.clone) clonesBefore.push_back (x);
+    auto cloneReach = [&] (const Note& c) -> juce::Range<int>
+    {
+        if (a->poly)
+        {
+            const auto r = polyNoteReach (*a, c);
+            return { r.first, juce::jmax (r.first, r.second) };
+        }
+        const double pad = 0.1 * a->sampleRate; // boundary fades
+        return { (int) juce::jmax (0.0, c.outStart - pad), (int) juce::jmin ((double) len, juce::jmax (0.0, c.outEnd + pad)) };
+    };
+
     juce::Range<int> range;
-    if (fullRenderNeeded || renderedNotes.size() != n.size())
+    if (fullRenderNeeded || mainBefore.size() != mainNow.size() || clonesBefore.size() != clonesNow.size())
         range = { 0, len };
     else
     {
-        double lo = 1.0e18, hi = -1.0e18;
-        for (size_t i = 0; i < n.size(); ++i)
+        if (a->poly)
         {
-            if (sameEdit (renderedNotes[i], n[i]))
-                continue;
-            // a note's edit can affect the time map and boundary cross-fades up to its neighbours
-            for (size_t j = (i > 0 ? i - 1 : 0); j <= juce::jmin (i + 1, n.size() - 1); ++j)
+            // a polyphonic edit only changes the audio around the notes that changed
+            int lo = len, hi = 0;
+            for (size_t i = 0; i < mainNow.size(); ++i)
             {
-                lo = juce::jmin (lo, renderedNotes[j].outStart, n[j].outStart, n[j].inStart (a->hop));
-                hi = juce::jmax (hi, renderedNotes[j].outEnd, n[j].outEnd, n[j].inEnd (a->hop));
+                if (sameEdit (mainBefore[i], mainNow[i]))
+                    continue;
+                for (const auto* nt : { &mainBefore[i], &mainNow[i] })
+                {
+                    const auto reach = polyNoteReach (*a, *nt);
+                    lo = juce::jmin (lo, reach.first);
+                    hi = juce::jmax (hi, reach.second);
+                }
+            }
+            if (hi > lo)
+                range = { lo, hi };
+        }
+        else
+        {
+            double lo = 1.0e18, hi = -1.0e18;
+            for (size_t i = 0; i < mainNow.size(); ++i)
+            {
+                if (sameEdit (mainBefore[i], mainNow[i]))
+                    continue;
+                // a note's edit can affect the time map and boundary cross-fades up to its neighbours
+                for (size_t j = (i > 0 ? i - 1 : 0); j <= juce::jmin (i + 1, mainNow.size() - 1); ++j)
+                {
+                    lo = juce::jmin (lo, mainBefore[j].outStart, mainNow[j].outStart, mainNow[j].inStart (a->hop));
+                    hi = juce::jmax (hi, mainBefore[j].outEnd, mainNow[j].outEnd, mainNow[j].inEnd (a->hop));
+                }
+            }
+            if (hi >= lo)
+            {
+                const double pad = 0.1 * a->sampleRate; // covers the boundary fades
+                // Grains after the edit land in new places until the new chain meets the old one again. Stopping
+                // before that point would splice two out-of-phase waveforms together, which is heard as a click.
+                const int rejoin = findGrainChainRejoin (*a, mainBefore, mainNow, (int) juce::jmin ((double) len, hi + pad));
+                const int tail = (int) (0.02 * a->sampleRate) + 6 * a->hop; // last old grain + the loudness matcher's reach
+                range = { juce::jmax (0, (int) (lo - pad)), juce::jmin (len, rejoin + tail) };
             }
         }
-        if (hi < lo)
+        for (size_t i = 0; i < clonesNow.size(); ++i)
+            if (! sameEdit (clonesBefore[i], clonesNow[i]))
+                for (const auto* c : { &clonesBefore[i], &clonesNow[i] })
+                    range = range.isEmpty() ? cloneReach (*c) : range.getUnionWith (cloneReach (*c));
+        if (range.isEmpty())
         {
             renderedNotes = n; // only the selection changed
             renderedEdit = ver;
             return;
         }
-        const double pad = 0.1 * a->sampleRate; // covers the boundary fades
-        // Grains after the edit land in new places until the new chain meets the old one again. Stopping
-        // before that point would splice two out-of-phase waveforms together, which is heard as a click.
-        const int rejoin = findGrainChainRejoin (*a, renderedNotes, n, (int) juce::jmin ((double) len, hi + pad));
-        const int tail = (int) (0.02 * a->sampleRate) + 6 * a->hop; // last old grain + the loudness matcher's reach
-        range = { juce::jmax (0, (int) (lo - pad)), juce::jmin (len, rejoin + tail) };
     }
 
     // bring `back` up to date with `front` where the previous render changed only `front`
@@ -756,7 +1028,38 @@ void Engine::doRender()
 
     std::vector<const float*> inputs;
     for (auto& ch : take) inputs.push_back (ch.data());
-    renderTake (inputs, *a, n, back, range.getStart(), range.getEnd());
+    auto renderNotes = [&] (const std::vector<Note>& ns, std::vector<std::vector<float>>& out, int from, int to)
+    {
+        if (a->poly)
+            renderPolyphonic (inputs, *a, ns, out, from, to);
+        else
+            renderTake (inputs, *a, ns, out, from, to);
+    };
+    renderNotes (mainNow, back, range.getStart(), range.getEnd());
+
+    // A clone's sound = the take rendered with the clone minus the take rendered with the clone muted.
+    std::vector<std::vector<float>> wet, dry;
+    for (const auto& c : clonesNow)
+    {
+        const auto r = cloneReach (c).getIntersectionWith (range);
+        if (c.muted || r.isEmpty())
+            continue;
+        std::vector<Note> on { c }, off { c };
+        on[0].clone = off[0].clone = false;
+        off[0].muted = true;
+        wet.resize (back.size());
+        dry.resize (back.size());
+        for (size_t ch = 0; ch < back.size(); ++ch)
+        {
+            wet[ch].resize (back[ch].size());
+            dry[ch].resize (back[ch].size());
+        }
+        renderNotes (on, wet, r.getStart(), r.getEnd());
+        renderNotes (off, dry, r.getStart(), r.getEnd());
+        for (size_t ch = 0; ch < back.size(); ++ch)
+            for (int i = r.getStart(); i < r.getEnd(); ++i)
+                back[ch][(size_t) i] += wet[ch][(size_t) i] - dry[ch][(size_t) i];
+    }
     {
         const juce::SpinLock::ScopedLockType al (audioLock);
         std::swap (front, back);
@@ -823,7 +1126,12 @@ void Engine::doSpectrogram()
 void Engine::loadTakeBlocking (std::vector<std::vector<float>> audio, double sr, juce::int64 start)
 {
     auto mono = monoMix (audio);
-    auto result = analyzeTake (mono.data(), (int) mono.size(), sr);
+    auto result = analyse (mono, sr, false);
+    installTake (std::move (audio), sr, start, std::move (result));
+}
+
+void Engine::loadTakeBlocking (std::vector<std::vector<float>> audio, double sr, juce::int64 start, AnalysisResult result)
+{
     installTake (std::move (audio), sr, start, std::move (result));
 }
 
@@ -853,7 +1161,7 @@ bool Engine::waitUntilIdle (int timeoutMs)
     while (juce::Time::getMillisecondCounter() < end)
     {
         const auto s = captureState.load();
-        if (! analysing.load() && s != CaptureState::finished && editVersion.load() == renderedEdit)
+        if (! analysing.load() && ! reanalysePending.load() && ! importPending.load() && s != CaptureState::finished && editVersion.load() == renderedEdit)
             return true;
         juce::Thread::sleep (10);
     }
@@ -864,6 +1172,8 @@ bool Engine::waitUntilIdle (int timeoutMs)
 juce::ValueTree Engine::saveState() const
 {
     juce::ValueTree t ("NoteForgeTake");
+    t.setProperty ("algo", polyMode.load() ? "poly" : "melodic", nullptr);
+    t.setProperty ("sens", getPolySensitivity(), nullptr);
     const juce::ScopedLock work (workLock);
     auto a = getAnalysis();
     if (a == nullptr || take.empty())
@@ -930,19 +1240,60 @@ juce::ValueTree Engine::saveState() const
         c.setProperty ("fm", n.formant, nullptr);
         c.setProperty ("gd", n.gainDb, nullptr);
         c.setProperty ("mu", n.muted, nullptr);
+        if (n.clone) c.setProperty ("cl", true, nullptr);
         c.setProperty ("os", n.outStart, nullptr);
         c.setProperty ("oe", n.outEnd, nullptr);
         if (! n.bend.empty())
             c.setProperty ("bd", toBlock (n.bend), nullptr);
+        if (n.isPoly())
+        {
+            c.setProperty ("pm", toBlock (n.polyMidi), nullptr);
+            c.setProperty ("pa", toBlock (n.polyAmp), nullptr);
+            c.setProperty ("pc", n.polyConf, nullptr);
+            c.setProperty ("id", n.polyId, nullptr);
+        }
         nt.appendChild (c, nullptr);
     }
+    if (a->poly)
+        nt.setProperty ("poly", true, nullptr); // even an empty list: the notes were assigned, not to be re-detected
     t.appendChild (nt, nullptr);
+
+    if (a->poly)
+    {
+        // every candidate the analysis found, so the sensitivity can still show or hide them after loading
+        const auto cands = getPolyCandidates();
+        const auto deleted = getDeletedCandidates();
+        juce::ValueTree ct ("Candidates");
+        for (auto& n : cands)
+        {
+            juce::ValueTree c ("C");
+            c.setProperty ("sf", n.startFrame, nullptr);
+            c.setProperty ("ef", n.endFrame, nullptr);
+            c.setProperty ("oc", n.origCenter, nullptr);
+            c.setProperty ("pm", toBlock (n.polyMidi), nullptr);
+            c.setProperty ("pa", toBlock (n.polyAmp), nullptr);
+            c.setProperty ("pc", n.polyConf, nullptr);
+            ct.appendChild (c, nullptr);
+        }
+        ct.setProperty ("deleted", toBlock (std::vector<juce::int32> (deleted.begin(), deleted.end())), nullptr);
+        t.appendChild (ct, nullptr);
+    }
     return t;
 }
 
 void Engine::loadState (const juce::ValueTree& t)
 {
-    if (! t.hasType ("NoteForgeTake") || ! t.hasProperty ("sr"))
+    if (! t.hasType ("NoteForgeTake"))
+        return;
+    const auto algo = t.getProperty ("algo", "melodic").toString();
+    polyMode = algo.startsWith ("poly");
+    {
+        // the "Dense chords" detection of older versions found more notes: a higher sensitivity does that now
+        const float dflt = algo == "polyDense" ? 0.75f : kPolyDefaultSensitivity;
+        const juce::ScopedLock sl (modelLock);
+        polySensitivity = juce::jlimit (0.0f, 1.0f, (float) t.getProperty ("sens", dflt));
+    }
+    if (! t.hasProperty ("sr"))
         return;
 
     const double sr = t["sr"];
@@ -990,8 +1341,27 @@ void Engine::loadState (const juce::ValueTree& t)
     const auto legacyMidi = fromBlock<float> (t["midi"]);
     const auto legacyVoiced = fromBlock<uint8_t> (t["voiced"]);
     const size_t nf = (size_t) (a.numSamples / juce::jmax (1, a.hop) + 1);
+    const auto notesTree = t.getChildWithName ("Notes");
+    bool polyNotesSaved = notesTree.isValid() && (notesTree.getNumChildren() > 0 || (bool) notesTree.getProperty ("poly", false));
+    for (const auto& c : notesTree)
+        if (! c.hasProperty ("pm")) polyNotesSaved = false;
 
-    if (a.hop > 0 && a.rms.size() == nf && a.rawHz.size() == nf && a.aperiodicity.size() == nf)
+    if (polyMode.load())
+    {
+        if (polyNotesSaved && a.hop > 0 && a.rms.size() == nf)
+        {
+            // the notes carry their own pitch curves: nothing to re-detect
+            a.poly = true;
+            a.midi.assign (nf, 0.0f);
+            a.voiced.assign (nf, 0);
+            if (a.rawHz.size() != nf) a.rawHz.assign (nf, 0.0f);
+            if (a.aperiodicity.size() != nf) a.aperiodicity.assign (nf, 1.0f);
+            a.maxRms = *std::max_element (a.rms.begin(), a.rms.end());
+        }
+        else
+            r = analyzePolyphonic (mono.data(), (int) mono.size(), sr);
+    }
+    else if (a.hop > 0 && a.rms.size() == nf && a.rawHz.size() == nf && a.aperiodicity.size() == nf)
         finalizeAnalysis (a, mono.data());
     else if (a.hop > 0 && a.rms.size() == nf && legacyMidi.size() == nf && legacyVoiced.size() == nf)
     {
@@ -1011,8 +1381,7 @@ void Engine::loadState (const juce::ValueTree& t)
     else
         r = analyzeTake (mono.data(), (int) mono.size(), sr);
 
-    const auto notesTree = t.getChildWithName ("Notes");
-    if (notesTree.isValid())
+    if (notesTree.isValid() && (! polyMode.load() || polyNotesSaved))
     {
         r.notes.clear();
         for (const auto& c : notesTree)
@@ -1027,6 +1396,7 @@ void Engine::loadState (const juce::ValueTree& t)
             n.formant = c["fm"];
             n.gainDb = c["gd"];
             n.muted = c["mu"];
+            n.clone = c.getProperty ("cl", false);
             n.outStart = c["os"];
             n.outEnd = c["oe"];
             if (c.hasProperty ("bd"))
@@ -1035,10 +1405,62 @@ void Engine::loadState (const juce::ValueTree& t)
                 if ((int) n.bend.size() != n.endFrame - n.startFrame)
                     n.bend.clear();
             }
+            if (c.hasProperty ("pm"))
+            {
+                readPolyCurves (c, n);
+                n.polyId = c.getProperty ("id", -1);
+            }
             r.notes.push_back (n);
         }
     }
-    installTake (std::move (audio), sr, (juce::int64) t["start"], std::move (r));
+
+    PolyCandidates restored;
+    const bool restoring = polyMode.load() && polyNotesSaved && r.analysis.poly;
+    if (restoring)
+    {
+        const auto ct = t.getChildWithName ("Candidates");
+        if (ct.isValid())
+        {
+            for (const auto& c : ct)
+            {
+                Note n;
+                n.startFrame = c["sf"];
+                n.endFrame = c["ef"];
+                n.origCenter = c["oc"];
+                readPolyCurves (c, n);
+                n.polyId = (int) restored.notes.size();
+                n.outStart = n.inStart (a.hop);
+                n.outEnd = n.inEnd (a.hop);
+                restored.notes.push_back (std::move (n));
+            }
+            for (int id : fromBlock<juce::int32> (ct["deleted"]))
+                if (juce::isPositiveAndBelow (id, (int) restored.notes.size()))
+                    restored.deleted.insert (id);
+            for (auto& n : r.notes)
+                if (! juce::isPositiveAndBelow (n.polyId, (int) restored.notes.size()))
+                    n.polyId = -1;
+        }
+        else
+        {
+            // saved before the sensitivity slider existed: the notes as they were are the candidates, all sure
+            for (auto& n : r.notes)
+            {
+                n.polyId = (int) restored.notes.size();
+                n.polyConf = 1.0f;
+                Note c;
+                c.startFrame = n.startFrame;
+                c.endFrame = n.endFrame;
+                c.origCenter = n.origCenter;
+                c.polyMidi = n.polyMidi;
+                c.polyAmp = n.polyAmp;
+                c.polyId = n.polyId;
+                c.outStart = c.inStart (a.hop);
+                c.outEnd = c.inEnd (a.hop);
+                restored.notes.push_back (std::move (c));
+            }
+        }
+    }
+    installTake (std::move (audio), sr, (juce::int64) t["start"], std::move (r), false, restoring ? &restored : nullptr);
     {
         const juce::ScopedLock il (importLock);
         importedName = t.getProperty ("importedName", juce::String()).toString();
@@ -1111,7 +1533,7 @@ void Engine::doImport()
     const double rate = reader->sampleRate;
 
     auto mono = monoMix (audio);
-    auto result = analyzeTake (mono.data(), (int) mono.size(), rate, &progress, &cancelAnalysis);
+    auto result = analyse (mono, rate);
     if (! cancelAnalysis.load())
     {
         synced = false;

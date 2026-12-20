@@ -32,6 +32,7 @@ struct EditorState
     int magnet = 0;                // index into magnetOptions
     Scale scale;
     bool auditionOnClick = true;
+    bool assignMode = false;       // note assignment (polyphonic takes): correct what was detected
 
     // Host info, supplied by the plugin (defaults keep the editor usable stand-alone).
     std::function<juce::int64()> playheadSample = [] { return (juce::int64) -1; };
@@ -39,7 +40,7 @@ struct EditorState
     std::function<double()> bpm = [] { return 120.0; };
     std::function<int()> beatsPerBar = [] { return 4; };
 
-    std::function<void()> onSelectionChanged, onNotesEdited, onToolChanged;
+    std::function<void()> onSelectionChanged, onNotesEdited, onToolChanged, onAssignModeChanged;
     std::function<void (int pitchClass)> toggleNote;  // shift+click on the keyboard strip
     std::function<void (int midi, bool on)> playNote; // click on the keyboard strip: piano sound
 
@@ -65,7 +66,7 @@ struct EditorState
         switch (snap)
         {
             case SnapMode::scale:     return scale.snap (midi);
-            case SnapMode::chromatic: return std::round (midi);
+            case SnapMode::chromatic: return scale.nearestNote (midi);
             case SnapMode::off:       break;
         }
         return midi;
@@ -94,6 +95,17 @@ public:
 
     // ---- commands used by the toolbar / inspector ----
     const std::vector<Note>& getNotes() const noexcept { return notes; }
+    const Scale& getScale() const noexcept { return state.scale; } // includes the reference tuning
+    // Polyphonic takes: notes overlap; every tool works on them, each note is moved and stretched on its own.
+    bool isPolyTake() const noexcept { return analysis != nullptr && analysis->poly; }
+    bool toolAvailable (Tool) const noexcept { return true; }
+
+    // Note assignment mode (polyphonic takes, like Melodyne's): correct the detection itself. Double-click adds a
+    // missed note, Delete removes one that isn't really there, dragging a note up/down fixes its detected pitch.
+    bool inAssignMode() const noexcept { return state.assignMode && isPolyTake(); }
+    void setAssignMode (bool on);
+    void deleteSelectedNotes();                        // assignment: these notes were not really played
+    int addNoteAt (double takeSample, float midi);     // assignment: a note the detector missed (-1: none added)
     std::vector<int> selectedIndices() const;
     void applyToSelection (const std::function<void (Note&)>& fn, bool pushUndo = true);
     void beginGesture();                 // push an undo snapshot before a continuous edit
@@ -121,7 +133,7 @@ public:
     void runEditMenuChoice (int choice, int noteIndex, double clickSample);     // right-click menu actions
 
 private:
-    enum class Drag { none, rubber, move, pitchOnly, timeOnly, stretchLeft, stretchRight, param, bend, scrollView, marker, keys };
+    enum class Drag { none, rubber, move, pitchOnly, timeOnly, stretchLeft, stretchRight, param, bend, scrollView, marker, keys, assignPitch };
     enum class Zone { none, body, edgeLeft, edgeRight, vibrato, drift, line }; // what a click at some spot on a note would grab
     static constexpr float zoneHeight = 14.0f;
 
@@ -161,6 +173,23 @@ private:
 
     Engine& engine;
     EditorState& state;
+
+    // Note assignment: how many of the detected notes are shown (Engine::setPolySensitivity), at the bottom
+    // right of the grid next to the assignment help, like Melodyne's sensitivity slider.
+    class SensitivityBar : public juce::Component, public juce::SettableTooltipClient
+    {
+    public:
+        SensitivityBar();
+        void paint (juce::Graphics&) override;
+        void resized() override;
+        juce::Slider slider { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
+        static constexpr int barWidth = 268, barHeight = 22;
+    };
+    SensitivityBar sensitivityBar;
+    bool sensitivityDragging = false, sensitivityUndoPending = false; // one undo step per slider gesture
+    juce::Rectangle<int> sensitivityBarArea() const;
+    void sensitivityChanged();
+    void updateSensitivityBar();
     std::shared_ptr<const Analysis> analysis;
     std::vector<Note> notes;
     juce::uint32 seenModel = 0;

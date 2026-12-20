@@ -13,7 +13,7 @@ namespace
         { Tool::drift,      "Drift",   "Pitch drift tool (5): drag to straighten or exaggerate slow pitch drift and scoops. Double-click toggles straight / original." },
         { Tool::formant,    "Formant", "Formant tool (6): drag up/down to shift the vocal character without changing pitch. Double-click resets." },
         { Tool::amplitude,  "Amp",     "Amplitude tool (7): drag up/down to change a note's level. Double-click resets. Delete key mutes." },
-        { Tool::split,      "Split",   "Note separation tool (8): click inside a note to split it. Click right on the line between two joined notes to cut them apart with a silent gap. Alt+click merges it with the next note." },
+        { Tool::split,      "Split",   "Note separation tool (8): click inside a note to split it. Click right on the line between two joined notes to cut them apart with a silent gap. Alt+click merges it with the next note (in chords: the next one of the same pitch)." },
         { Tool::slide,      "Slide",   "Slide tool (9): drag the pitch line up or down at any spot to reshape a slide or scoop, without moving the rest of the note. Shift = small area, Ctrl = large area. Double-click clears it." },
     };
 
@@ -134,6 +134,7 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
     state.onSelectionChanged = [this] { inspector.update(); };
     state.onNotesEdited = [this] { inspector.update(); };
     state.onToolChanged = [this] { updateToolButtons(); };
+    state.onAssignModeChanged = [this] { updatePolyControls(); };
     state.playNote = [this] (int midi, bool on) { proc.playNote (midi, on); };
     state.hostLinked = [this] { return bridge.isConnected(); };
     state.moveHostPlayhead = [this] (double s, bool force) { bridge.setPosition (s, force); };
@@ -184,6 +185,17 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
     linkButton.setTooltip ("Link NoteForge to FL Studio's transport so the marker tab moves FL's playhead. Click for setup.");
     linkButton.onClick = [this] { showLinkHelp(); };
     addAndMakeVisible (linkButton);
+
+    supportButton.setButtonText (juce::String::fromUTF8 ("\xe2\x99\xa5 Support"));
+    supportButton.setTooltip ("NoteForge is free. If it helps your music, you can support its development (opens your web browser).");
+    supportButton.setColour (juce::TextButton::textColourOffId, theme::accent);
+    supportButton.onClick = [] { juce::URL (noteForgeSupportUrl).launchInDefaultBrowser(); };
+    addAndMakeVisible (supportButton);
+
+    helpButton.setTooltip ("Quick tour: the main parts of NoteForge and its shortcuts (F1)");
+    helpButton.setColour (juce::TextButton::textColourOffId, theme::accent);
+    helpButton.onClick = [this] { showTutorial(); };
+    addAndMakeVisible (helpButton);
     playButton.onClick = [this] { noteEditor.togglePreview(); };
     addAndMakeVisible (toStartButton);
     addAndMakeVisible (playButton);
@@ -288,6 +300,7 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
         syncScale();
     };
     addAndMakeVisible (notePicker);
+    setupTuningKnob();
     state.toggleNote = [this] (int pc)
     {
         const unsigned m = proc.getNoteMask() ^ (1u << pc);
@@ -328,6 +341,26 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
     status.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (status);
 
+    algorithmBox.addSectionHeading ("Note detection");
+    algorithmBox.addItem ("Melodic", 1);
+    algorithmBox.addItem ("Polyphonic", 2);
+    algorithmBox.setSelectedId (algorithmId(), juce::dontSendNotification);
+    algorithmBox.setTooltip ("How notes are detected. Melodic: one voice or solo instrument (vocals, a lead line). "
+                             "Polyphonic: chords and several notes at once (guitar, piano, pads) - each note gets its own blob "
+                             "you can move up or down, change in level or mute, even inside a chord. "
+                             "How many notes are shown is set with the Sensitivity slider in note assignment mode (Assign). "
+                             "Changing it re-detects the current take.");
+    algorithmBox.onChange = [this] { chooseAlgorithm (algorithmBox.getSelectedId()); };
+    addAndMakeVisible (algorithmBox);
+
+    assignButton.setClickingTogglesState (true);
+    assignButton.setTooltip ("Note assignment (A), for polyphonic takes: correct what was detected. Double-click to add a note "
+                             "the detection missed, Delete removes a note that isn't really there, dragging a note up or down "
+                             "fixes its detected pitch (e.g. an octave error), and the Sensitivity slider shows more or fewer of the "
+                             "notes the detection found. Later edits then move the right partials.");
+    assignButton.onClick = [this] { noteEditor.setAssignMode (assignButton.getToggleState()); };
+    addChildComponent (assignButton);
+
     const int savedW = proc.uiState.getProperty ("w", 1320), savedH = proc.uiState.getProperty ("h", 800);
     setResizable (true, true);
     setResizeLimits (980, 600, 3200, 2000);
@@ -336,6 +369,130 @@ NoteForgeEditor::NoteForgeEditor (NoteForgeProcessor& p)
     syncScale();
     updateMode();
     startTimerHz (15);
+
+    // first time on this computer: start the tour once the window is up
+    if (! nf::TutorialOverlay::hasBeenSeen())
+        juce::Timer::callAfterDelay (600, [safe = juce::Component::SafePointer<NoteForgeEditor> (this)]
+                                     { if (safe != nullptr && safe->isShowing()) safe->showTutorial(); });
+}
+
+void NoteForgeEditor::showTutorial()
+{
+    if (tutorial == nullptr)
+    {
+        tutorial = std::make_unique<nf::TutorialOverlay>();
+        addChildComponent (*tutorial);
+        tutorial->onClose = [this] { noteEditor.grabKeyboardFocus(); };
+    }
+    tutorial->setSteps (tutorialSteps());
+    tutorial->setBounds (getLocalBounds());
+    tutorial->start();
+}
+
+std::vector<nf::TutorialOverlay::Step> NoteForgeEditor::tutorialSteps()
+{
+    // area covered by the visible ones of these components
+    auto areaOf = [this] (std::vector<juce::Component*> cs)
+    {
+        return [this, cs]
+        {
+            juce::Rectangle<int> r;
+            for (auto* c : cs)
+                if (c != nullptr && c->isVisible() && c->getParentComponent() == this)
+                    r = r.isEmpty() ? c->getBounds() : r.getUnion (c->getBounds());
+            return r;
+        };
+    };
+    std::vector<juce::Component*> tools;
+    for (auto* b : toolButtons) tools.push_back (b);
+
+    const bool live = proc.isLiveMode();
+    std::vector<nf::TutorialOverlay::Step> s;
+    s.push_back ({ "Welcome to NoteForge",
+                   "A quick tour of the main parts and the shortcuts worth knowing. It takes a minute.\n\n"
+                   "Use Next and Back (or the arrow keys). Close it any time with the x or Esc. "
+                   "You can open it again later with the ? button at the top right, or F1.",
+                   {}, {} });
+    s.push_back ({ "1. Get your audio in",
+                   "Drag a vocal (or any recording) from FL's browser or Explorer and drop it anywhere on NoteForge, "
+                   "or use Import. Then press play in FL: NoteForge finds where the file sits in your song by itself.\n"
+                   "Or press TRANSFER and play your song to record what's on the track.",
+                   {}, areaOf ({ &transferButton, &importButton }) });
+    s.push_back ({ "2. Edit or Live",
+                   "EDIT fixes notes after recording, like Melodyne.\n"
+                   "LIVE is real-time auto-tune for singing through while you record.",
+                   {}, areaOf ({ &editModeButton, &liveModeButton }) });
+    if (live)
+    {
+        s.push_back ({ "3. Live auto-tune",
+                       "Pick the key and scale, then sing. Switch to EDIT to see the full tour of the note editor.",
+                       {}, areaOf ({ &liveView }) });
+    }
+    else
+    {
+        s.push_back ({ "3. Notes are blobs",
+                       "Every note you sang or played is a blob, with its real pitch curve drawn through it. "
+                       "Select notes first, then change them.",
+                       { { "Click", "select a note" },
+                         { "Shift / Ctrl + click", "add to or remove from the selection" },
+                         { "Drag empty space", "box-select" },
+                         { "Ctrl + A", "select all" },
+                         { "Esc", "select none" },
+                         { "Left / Right", "select the previous / next note (and hear it)" } },
+                       areaOf ({ &noteEditor }) });
+        s.push_back ({ "4. Change pitch and timing",
+                       "Drag a note up or down to change its pitch, left or right to move it in time.",
+                       { { "Drag", "move pitch (snapped) and time" },
+                         { "Shift + drag", "fine pitch, in cents" },
+                         { "Alt + drag", "magnet off for this move" },
+                         { "Up / Down", "selected notes one semitone up / down" },
+                         { "Alt + Up / Down", "fine steps" },
+                         { "Double-click", "snap the note onto the nearest note" },
+                         { "0", "reset the selected notes" },
+                         { "Delete", "mute / unmute the selected notes" } },
+                       areaOf ({ &noteEditor }) });
+        s.push_back ({ "5. Tools",
+                       "Each tool changes what dragging a note does: pitch only, time only, vibrato, drift, "
+                       "formant (voice character), volume, split, and slide shape.",
+                       { { "1 - 9", "pick a tool (the same key again: back to Main)" },
+                         { "Split: click", "cut a note in two" },
+                         { "Split: Alt + click", "merge with the next note" },
+                         { "Right-click a note", "split, merge, mute, reset... and Clone note for harmonies" } },
+                       areaOf (tools) });
+        s.push_back ({ "6. Get around",
+                       "Play, zoom and scroll without leaving the keyboard.",
+                       { { "Space or P", "play / stop" },
+                         { "Home", "back to the start" },
+                         { "Double-click ruler", "play from there" },
+                         { "Wheel", "scroll up / down" },
+                         { "Shift + wheel", "scroll left / right" },
+                         { "Ctrl + wheel", "zoom in time (or wheel over the ruler)" },
+                         { "Ctrl + Shift + wheel", "zoom in pitch" },
+                         { "Middle-drag", "pan the view (or Ctrl + Alt + drag)" } },
+                       areaOf ({ &toStartButton, &playButton, &linkButton }) });
+        s.push_back ({ "7. Key and one-click fixes",
+                       "Set the song's key and scale (or press Detect Key). Correct Pitch then tunes every selected "
+                       "note to it, and Quantize Time snaps notes to the beat.",
+                       { { "Click a piano key", "hear that note" },
+                         { "Shift + click a key", "turn that note on / off for tuning" } },
+                       areaOf ({ &keyLabel, &keyBox, &scaleBox, &notePicker, &tuningKnob, &detectKeyButton,
+                                 &correctButton, &quantizeButton }) });
+        s.push_back ({ "8. Chords and instruments",
+                       "For guitar, piano or anything with chords, pick Polyphonic here: each note of a chord becomes "
+                       "its own blob. Assign lets you fix what was detected.",
+                       { { "A", "note assignment mode (polyphonic takes)" },
+                         { "Assign: double-click", "add a note the detection missed" },
+                         { "Assign: Delete", "remove a note that isn't really there" } },
+                       areaOf ({ &algorithmBox, &assignButton }) });
+    }
+    s.push_back ({ "Undo everything",
+                   "Every edit can be undone, and your edits are saved inside your FL project.",
+                   { { "Ctrl + Z", "undo" }, { "Ctrl + Y", "redo (or Ctrl + Shift + Z)" } },
+                   areaOf ({ &undoButton, &redoButton }) });
+    s.push_back ({ "That's it",
+                   "Hover over any button to see what it does. This tour is always here: click ? or press F1.",
+                   {}, areaOf ({ &helpButton }) });
+    return s;
 }
 
 NoteForgeEditor::~NoteForgeEditor()
@@ -346,6 +503,11 @@ NoteForgeEditor::~NoteForgeEditor()
 
 bool NoteForgeEditor::keyPressed (const juce::KeyPress& k)
 {
+    if (k.getKeyCode() == juce::KeyPress::F1Key)
+    {
+        showTutorial();
+        return true;
+    }
     if (k.getKeyCode() != juce::KeyPress::spaceKey || k.getModifiers().isAnyModifierKeyDown() || proc.isLiveMode())
         return false;
     const auto now = juce::Time::getMillisecondCounter();
@@ -362,6 +524,61 @@ bool NoteForgeEditor::keyStateChanged (bool)
     if (! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey))
         spaceHeld = false;
     return false;
+}
+
+bool NoteForgeEditor::tuningInHz() const
+{
+    return proc.uiState.getProperty ("tuningUnit", "hz").toString() != "cents";
+}
+
+void NoteForgeEditor::setupTuningKnob()
+{
+    tuningAttach = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.params, "tuning", tuningKnob);
+    // the parameter is stored in cents; the knob shows Hz or cents, whichever the user prefers
+    tuningKnob.textFromValueFunction = [this] (double c)
+    {
+        return tuningInHz() ? "A4 " + juce::String (refCentsToHz ((float) c), 1) + " Hz"
+                            : juce::String::formatted ("%+.1f cents", c);
+    };
+    tuningKnob.valueFromTextFunction = [] (const juce::String& t) { return (double) NoteForgeProcessor::parseTuningText (t); };
+    tuningKnob.setDefaultValue (0.0);
+    tuningKnob.setTextBoxStyle (juce::Slider::TextBoxRight, false, 86, 24);
+    tuningKnob.setHelp ("Reference tuning",
+                        "the pitch every note is tuned to, set by where A4 sits (standard: 440 Hz = 0 cents). "
+                        "Set it to match a song, instrument or sample that isn't at 440, e.g. 432 or 442 Hz. "
+                        "Used by Live auto-tune, Correct Pitch, note snapping and the piano. "
+                        "Type a value in Hz or cents, or right-click to switch between Hz and cents.");
+    tuningKnob.addMenuItems = [this] (juce::PopupMenu& m)
+    {
+        const bool hz = tuningInHz();
+        m.addSeparator();
+        m.addSectionHeader ("Show as");
+        m.addItem (100, "Hertz (A4 = 440 Hz)", true, hz);
+        m.addItem (101, "Cents (0 = A4 at 440 Hz)", true, ! hz);
+        m.addSeparator();
+        m.addSectionHeader ("Common tunings");
+        m.addItem (110, "440 Hz (standard)");
+        m.addItem (111, "442 Hz (many orchestras)");
+        m.addItem (112, "443 Hz");
+        m.addItem (113, "432 Hz");
+        m.addItem (114, "415 Hz (baroque)");
+    };
+    tuningKnob.onMenuItem = [this] (int id)
+    {
+        if (id == 100 || id == 101)
+        {
+            proc.uiState.setProperty ("tuningUnit", id == 100 ? "hz" : "cents", nullptr);
+            tuningShownInHz = tuningInHz();
+            tuningKnob.updateText();
+            return;
+        }
+        const float hz[] = { 440.0f, 442.0f, 443.0f, 432.0f, 415.3047f }; // 415.30 Hz = exactly one semitone below 440
+        if (id >= 110 && id <= 114)
+            tuningKnob.setValue (refHzToCents (hz[id - 110]), juce::sendNotificationSync);
+    };
+    tuningShownInHz = tuningInHz();
+    tuningKnob.updateText();
+    addAndMakeVisible (tuningKnob);
 }
 
 void NoteForgeEditor::updateMagnetButton()
@@ -389,6 +606,69 @@ void NoteForgeEditor::showMagnetMenu()
                      });
 }
 
+int NoteForgeEditor::algorithmId() const
+{
+    return proc.engine.isPolyphonic() ? 2 : 1;
+}
+
+void NoteForgeEditor::chooseAlgorithm (int id)
+{
+    if (id == algorithmId() || id < 1)
+        return;
+    const bool poly = id >= 2;
+    const int previous = algorithmId();
+    auto apply = [this, poly]
+    {
+        proc.engine.setPolyphonic (poly);
+        updatePolyControls();
+        noteEditor.repaint();
+    };
+    if (! proc.engine.hasNoteEdits())
+    {
+        apply();
+        return;
+    }
+    messageBox = juce::AlertWindow::showScopedAsync (
+        juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+            .withTitle (poly ? "Detect notes as polyphonic" : "Detect notes as melodic")
+            .withMessage ("The notes of this take will be detected again, and the edits you made to them will be reset.")
+            .withButton ("Re-detect").withButton ("Cancel").withAssociatedComponent (this),
+        [this, apply, previous] (int r)
+        {
+            if (r == 1)
+                apply();
+            else
+                algorithmBox.setSelectedId (previous, juce::dontSendNotification);
+        });
+}
+
+void NoteForgeEditor::updatePolyControls()
+{
+    const bool poly = noteEditor.isPolyTake();
+    if (! poly && state.assignMode)
+        noteEditor.setAssignMode (false); // note assignment is for polyphonic takes only
+    if (assignButton.isVisible() != (poly && ! proc.isLiveMode()))
+    {
+        assignButton.setVisible (poly && ! proc.isLiveMode()); // only polyphonic takes have note assignment
+        resized();
+    }
+    if (assignButton.getToggleState() != noteEditor.inAssignMode())
+        assignButton.setToggleState (noteEditor.inAssignMode(), juce::dontSendNotification);
+    for (int i = 0; i < toolButtons.size(); ++i)
+    {
+        const bool ok = noteEditor.toolAvailable (toolInfos[i].tool);
+        toolButtons[i]->setEnabled (ok);
+        if (! ok && state.tool == toolInfos[i].tool)
+        {
+            state.tool = Tool::main;
+            updateToolButtons();
+        }
+    }
+    const int want = algorithmId();
+    if (algorithmBox.getSelectedId() != want && ! algorithmBox.isPopupActive())
+        algorithmBox.setSelectedId (want, juce::dontSendNotification);
+}
+
 void NoteForgeEditor::updateToolButtons()
 {
     for (int i = 0; i < toolButtons.size(); ++i)
@@ -398,11 +678,13 @@ void NoteForgeEditor::updateToolButtons()
 void NoteForgeEditor::syncScale()
 {
     const auto sc = proc.currentScale();
-    if (sc.root != state.scale.root || sc.type != state.scale.type || sc.mask != state.scale.mask)
+    if (sc.root != state.scale.root || sc.type != state.scale.type || sc.mask != state.scale.mask
+        || sc.refCents != state.scale.refCents)
     {
         state.scale = sc;
         noteEditor.repaint();
         notePicker.repaint();
+        inspector.update(); // note names and cents follow the reference tuning
     }
     if (keyBox.getSelectedId() != sc.root + 1) keyBox.setSelectedId (sc.root + 1, juce::dontSendNotification);
     if (scaleBox.getSelectedId() != sc.type + 1) scaleBox.setSelectedId (sc.type + 1, juce::dontSendNotification);
@@ -422,7 +704,7 @@ void NoteForgeEditor::updateMode()
                                 (juce::Component*) &transferButton, (juce::Component*) &toStartButton, (juce::Component*) &playButton,
                                 (juce::Component*) &importButton, (juce::Component*) &linkButton,
                                 (juce::Component*) &detectKeyButton, (juce::Component*) &correctButton,
-                                (juce::Component*) &quantizeButton, (juce::Component*) &clearButton })
+                                (juce::Component*) &quantizeButton, (juce::Component*) &clearButton, (juce::Component*) &algorithmBox })
         c->setVisible (! live);
 }
 
@@ -534,6 +816,12 @@ void NoteForgeEditor::showQuantize()
 void NoteForgeEditor::timerCallback()
 {
     syncScale();
+    updatePolyControls();
+    if (tuningInHz() != tuningShownInHz)
+    {
+        tuningShownInHz = tuningInHz();
+        tuningKnob.updateText();
+    }
     updateMode();
 
     const auto cap = proc.engine.getCaptureState();
@@ -581,6 +869,7 @@ void NoteForgeEditor::timerCallback()
             s = st;
     }
     status.setText (s, juce::dontSendNotification);
+    status.setTooltip (s); // the toolbar can cut long messages short
 }
 
 void NoteForgeEditor::paint (juce::Graphics& g)
@@ -625,33 +914,48 @@ void NoteForgeEditor::resized()
         b->setBounds (row1.removeFromLeft (50));
         row1.removeFromLeft (2);
     }
-    row1.removeFromRight (96); // logo
+    auto logo = row1.removeFromRight (96); // logo, with the tour's ? button at its left
+    helpButton.setBounds (logo.removeFromLeft (24).reduced (0, 3));
+    if (tutorial != nullptr)
+        tutorial->setBounds (getLocalBounds());
+    supportButton.setBounds (row1.removeFromRight (70));
+    row1.removeFromRight (8);
     for (auto* b : { &redoButton, &undoButton, &fitButton, &spectrumButton })
     {
-        b->setBounds (row1.removeFromRight (b == &spectrumButton ? 70 : b == &fitButton ? 38 : 46));
+        b->setBounds (row1.removeFromRight (b == &spectrumButton ? 66 : b == &fitButton ? 36 : 44));
         row1.removeFromRight (3);
     }
 
-    snapBox.setBounds (row2.removeFromLeft (150));
+    // the algorithm menu sits at the right end; everything else flows from the left
+    algorithmBox.setBounds (row2.removeFromRight (104).reduced (0, 1));
+    row2.removeFromRight (3);
+    if (assignButton.isVisible())
+    {
+        assignButton.setBounds (row2.removeFromRight (52));
+        row2.removeFromRight (3);
+    }
+    snapBox.setBounds (row2.removeFromLeft (128));
     row2.removeFromLeft (6);
-    magnetButton.setBounds (row2.removeFromLeft (92));
-    row2.removeFromLeft (10);
-    keyLabel.setBounds (row2.removeFromLeft (32));
+    magnetButton.setBounds (row2.removeFromLeft (80));
+    row2.removeFromLeft (6);
+    keyLabel.setBounds (row2.removeFromLeft (30));
     row2.removeFromLeft (4);
     keyBox.setBounds (row2.removeFromLeft (60));
     row2.removeFromLeft (4);
-    scaleBox.setBounds (row2.removeFromLeft (140));
+    scaleBox.setBounds (row2.removeFromLeft (124));
     row2.removeFromLeft (6);
-    notePicker.setBounds (row2.removeFromLeft (250));
-    row2.removeFromLeft (8);
-    detectKeyButton.setBounds (row2.removeFromLeft (90));
-    row2.removeFromLeft (14);
-    correctButton.setBounds (row2.removeFromLeft (120));
+    notePicker.setBounds (row2.removeFromLeft (224));
+    row2.removeFromLeft (6);
+    tuningKnob.setBounds (row2.removeFromLeft (112));
+    row2.removeFromLeft (6);
+    detectKeyButton.setBounds (row2.removeFromLeft (74));
+    row2.removeFromLeft (6);
+    correctButton.setBounds (row2.removeFromLeft (98));
     row2.removeFromLeft (4);
-    quantizeButton.setBounds (row2.removeFromLeft (124));
+    quantizeButton.setBounds (row2.removeFromLeft (100));
     row2.removeFromLeft (4);
-    clearButton.setBounds (row2.removeFromLeft (60));
-    row2.removeFromLeft (10);
+    clearButton.setBounds (row2.removeFromLeft (52));
+    row2.removeFromLeft (6);
     if (placeButton.isVisible())
     {
         placeButton.setBounds (row2.removeFromLeft (130));

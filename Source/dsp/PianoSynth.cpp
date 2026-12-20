@@ -74,7 +74,7 @@ void PianoSynth::noteOn (int midi, float velocity)
     v->midi = midi;
     v->sample = best;
     v->pos = 0.0;
-    v->step = std::pow (2.0, (midi - best->root) / 12.0 - best->cents / 1200.0) * best->rate / sr;
+    v->step = std::pow (2.0, (midi - best->root) / 12.0 + (tuningCents - best->cents) / 1200.0) * best->rate / sr;
     v->gain = velocity * 0.4f; // audition level: 60% quieter than the raw samples
     v->release = 1.0f;
     // the top ~20 keys of a grand have no dampers and keep ringing after release

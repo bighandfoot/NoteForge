@@ -16,6 +16,8 @@ public:
     void noteOn (int midi, float velocity = 0.8f);
     void noteOff (int midi);
     void allNotesOff();
+    // Reference tuning in cents from A4 = 440 Hz; applies to notes started afterwards.
+    void setTuningCents (float cents) noexcept { tuningCents = cents; }
     // Adds the piano to every channel.
     void render (float* const* out, int numChannels, int numSamples);
     bool isActive() const noexcept;
@@ -43,6 +45,7 @@ private:
     };
     std::array<Voice, numVoices> voices;
     double sr = 44100.0;
+    float tuningCents = 0.0f;
     uint32_t clock = 0;
 };
 } // namespace nf

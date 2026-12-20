@@ -10,6 +10,7 @@
 
 - **Live auto-tune** while you record, from a natural correction to the hard "T-Pain" effect.
 - **Fix individual notes after recording**, like Melodyne: pitch, timing, vibrato and formant.
+- **Edit notes inside chords** (polyphonic mode): move one note of a guitar or piano chord, change its level or mute it.
 - **Use it in FL Studio**, or any DAW that loads VST3 plugins on Windows.
 
 NoteForge shows your vocal as notes on a piano roll. Each note is a "blob" with its real pitch curve and the harmonics behind it. You drag the notes to fix pitch and timing, flatten or exaggerate vibrato, and change the character of the voice. It also has a real-time auto-tune mode for recording, with a delay low enough to sing through.
@@ -24,6 +25,8 @@ NoteForge shows your vocal as notes on a piano roll. Each note is a "blob" with 
 
 - **Drag & drop.** Drop a vocal file (WAV, AIFF, FLAC, OGG or MP3) onto the plugin. When you press play, NoteForge **finds where the file sits in your song by itself**, accurate to the sample. You can also record the audio in with **TRANSFER**.
 - **Note detection** finds notes, slides and vibrato, and shows the pitch curve and harmonic spectrum.
+- **Polyphonic mode (beta).** Pick *Polyphonic* in the menu at the right end of the second toolbar row, and NoteForge finds every note of chords, strums and piano parts (with Spotify's open-source basic-pitch model, built in; Apache-2.0, see `THIRD_PARTY_NOTICES.md`). Each note becomes its own blob that you can move up or down, give a different level, mute, re-tune with Correct Pitch, change its formant, or reshape with the Vibrato, Drift and Slide tools, even in the middle of a chord. Every tool works: moving a note in time or stretching its edges moves only that note (chord notes overlap, so nothing follows it), Quantize Time places note starts on the grid keeping their length, the Split tool cuts a note, and merging (Alt+click with Split, or the right-click menu) joins a note with the next note of the same pitch that touches it.
+- **Note assignment (polyphonic takes).** Click *Assign* (next to the detection menu) or press **A** to correct what was detected, like Melodyne's note assignment mode (the editor turns green and every note is outlined). **Double-click** an empty spot to add a note the detection missed: it starts there, at the semitone you clicked, and lasts as long as that pitch rings in the recording; its level is measured from the audio. Select a note that isn't really there and press **Delete** to remove it (its sound stays as recorded). **Drag a note up or down** to fix its detected pitch by whole semitones, e.g. an octave error; this resets that note's pitch edits. Assignment edits are undoable and saved with the project, and decide which partials later edits move. The **Sensitivity** slider at the bottom right of the editor (shown in assignment mode, like Melodyne's) sets how many of the detected notes are shown: drag it left to keep only the clearest notes, right to also show quieter, less certain ones, such as the inner notes of thick voicings (a doubled root, open guitar chords), at the risk of a few extra blobs an octave above real notes. Notes appear and disappear live, nothing is analysed again, and notes you edited, added, re-assigned or deleted stay as they are. Double-click the slider for the default (50%); a drag is one undo step, and the setting is saved with the project. A good way to work: set the slider so most real notes show, then delete the false ones and add the missing ones. Press **A** again when done.
 - **Tools:**
 
   | Tool | What it does |
@@ -40,6 +43,7 @@ NoteForge shows your vocal as notes on a piano roll. Each note is a "blob" with 
 
 - **Correct Pitch** is a one-click macro that tunes everything. **Quantize Time** snaps notes to the beat grid. **Detect Key** guesses the song's key.
 - **Note picker.** Click piano keys to choose exactly which notes it tunes to, or start from a key/scale preset.
+- **Reference tuning.** The small knob next to the note picker sets where A4 sits (440 Hz by default, anywhere from 415 to 466 Hz), for songs, instruments or samples that aren't at 440. Correct Pitch, note snapping, Live auto-tune, the note names and the piano all follow it. Right-click it to show the value in Hz or cents, or to pick 432, 442 or 415 Hz.
 - **Hear any note.** Click a key on the keyboard to hear it on a sampled Steinway grand.
 - **Playback marker** on the ruler, like FL's song-position marker. With the optional *FL link*, it moves FL's own playhead and starts FL from there.
 - **Workflow:**
@@ -54,7 +58,7 @@ NoteForge shows your vocal as notes on a piano roll. Each note is a "blob" with 
 
 - **Two engines:** *Low latency* for recording (about 5–9 ms delay) and *High quality* for mixing (formant control).
 - **Auto voice range** tunes everything from deep bass to soprano in the same song.
-- **Controls:** Retune Speed (0 ms gives the hard "T-Pain" effect), Correction amount, Formant, Transpose and Mix.
+- **Controls:** Retune Speed (0 ms gives the hard "T-Pain" effect), Correction amount, Formant, Transpose and Mix. The reference tuning knob (A4 = 440 Hz or anything you choose) works here too.
 - **BYPASS** lets you compare with and without tuning at exactly the same delay.
 - **The display shows:**
   - a piano-roll pitch graph that lights up the key you're singing;
@@ -107,6 +111,7 @@ To install by hand instead, copy the `NoteForge.vst3` folder into `C:\Program Fi
 | Change vibrato or drift (Main tool) | Drag the strip just above the note (vibrato) or just below it (drift) |
 | Snap a note to pitch | Double-click it. Ctrl+A first does the whole take |
 | Split, merge, flatten, reset | Right-click the note |
+| Show more or fewer detected notes (polyphonic) | *Assign* (A), then drag the *Sensitivity* slider at the bottom right |
 | Put a gap between two joined notes | Right-click a note, *Cut from next note*. Or with the Split tool, click the line between them |
 | Undo / redo | Ctrl+Z / Ctrl+Y |
 | Transpose a note | ↑ / ↓ (Alt = 10 cents) |
@@ -173,6 +178,8 @@ No AI and no internet: everything is classic signal processing running locally.
 |---|---|
 | Pitch tracking | YIN with an FFT difference function, a two-period periodicity check (so breath noise isn't taken for notes), and octave and edge clean-up |
 | Note detection | Vibrato-aware segmentation of the pitch curve, plus loudness dips |
+| Polyphonic detection | Spotify's basic-pitch network (Bittner et al., ICASSP 2022; Apache-2.0, Copyright 2022 Spotify AB), ported to plain C++ with its weights built in: harmonic constant-Q front end, note / onset / contour posteriorgrams, basic-pitch's note creation. Each note's pitch curve follows the contour output, refined on the partials' spectral peaks; its level is measured from the audio. Fallback: iterative harmonic-salience multi-pitch estimation with cancellation (after Klapuri, 2006) |
+| Polyphonic editing | Each edited note's partials are lifted out of the STFT (shared partials are split by level and fit), moved with phase-coherent bin shifting (after Laroche & Dolson) and put back. Everything else stays sample-identical |
 | Edit-mode resynthesis | TD-PSOLA with pitch marks on the glottal pulses. Formants are shifted by resampling each grain, timing by a time map, and loudness is matched afterwards. Only the edited region is re-rendered, and the result is sample-identical to a full render |
 | Live, high quality | Streaming PSOLA with causal pitch frames |
 | Live, low latency | Pitch-synchronous variable delay line, which jumps one period with a cross-fade |
@@ -183,7 +190,7 @@ Project layout:
 
 | Folder | Contents |
 |---|---|
-| `Source/dsp` | Pitch detection, analysis, renderer, live tuner, spectrogram, alignment, piano sampler |
+| `Source/dsp` | Pitch detection, analysis, renderer, polyphonic analysis and renderer, live tuner, spectrogram, alignment, piano sampler |
 | `Source/model` | Notes, scales, editing operations |
 | `Source/ui` | Editor, piano roll, live page, note picker, FL link |
 | `Source/Engine.*` | Transfer and import, background analysis and rendering, project save/load |
@@ -195,9 +202,15 @@ Project layout:
 
 ## Limitations
 
-- **One voice at a time.** NoteForge works on lead vocals and single instruments, not chords. Melodyne's polyphonic "DNA" mode isn't implemented.
+- **Polyphonic mode is a beta.** At the default sensitivity it finds about four in five of the notes in dense piano and guitar test material, and about a third of what it shows is wrong, many of those octave ghosts (Tools/bench); lower the *Sensitivity* in note assignment mode for fewer, surer notes, or raise it for notes that double another an octave or a twelfth higher, the hardest case. A moved note's attack goes with it, but when several notes are struck together (a strum) the attack is shared between them. An added note's level comes from a simple harmonic estimate, so a note that shares most partials with a louder one (an octave below it) may get too high a level. Partials that two notes share are split between them, so moving or muting one note of an octave or unison leaves part of its sound behind.
 - **No ARA.** FL Studio doesn't support ARA, so audio has to be dropped in or transferred by playing it.
 - **Windows only** for now. A macOS build would need compiling on a Mac.
+
+## Support NoteForge
+
+NoteForge is free and always will be. If it helps your music and you'd like to support its development, you can do that here: **[Support NoteForge](https://ko-fi.com/bighandfoot)**. The **♥ Support** button in the plugin opens the same page.
+
+Starring the repo and sharing NoteForge with other producers helps a lot too.
 
 ## Contact
 
@@ -211,4 +224,4 @@ Project layout:
 
 ## License
 
-NoteForge is free software under the **GNU Affero General Public License v3.0**. See [LICENSE](LICENSE). It uses JUCE under JUCE's AGPLv3 option.
+NoteForge is free software under the **GNU Affero General Public License v3.0**. See [LICENSE](LICENSE). It uses JUCE under JUCE's AGPLv3 option. Third-party components are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [docs/LICENSING.md](docs/LICENSING.md) explains licensing, patents and trademarks.

@@ -6,6 +6,8 @@
 #include "dsp/Align.h"
 #include "dsp/LiveTuner.h"
 #include "dsp/PianoSynth.h"
+#include "dsp/Poly.h"
+#include "dsp/PolyAssign.h"
 #include "dsp/Renderer.h"
 #if NOTEFORGE_UI_SNAPSHOT
  #include "ui/NoteEditor.h"
@@ -850,6 +852,514 @@ int main()
         correctPitch (e, 1.0f, 0.0f, &cTriad);
         check (std::abs (e[(size_t) iE].center() - 64.0f) < 1e-4f && std::abs (e[(size_t) iC].center() - 60.0f) < 1e-4f,
                "correct pitch uses the picked notes", e[(size_t) iE].center());
+    }
+
+    std::printf ("== polyphonic mode (chords)\n");
+    {
+        // chords and a melody over a held bass, played by the built-in Steinway
+        struct PN { double t, d; int m; };
+        const std::vector<PN> score {
+            { 0.20, 1.30, 60 }, { 0.20, 1.30, 64 }, { 0.20, 1.30, 67 },                     // C major
+            { 1.80, 1.40, 57 }, { 1.80, 1.40, 60 }, { 1.80, 1.40, 64 }, { 1.80, 1.40, 67 }, // A minor 7
+            { 3.60, 1.80, 43 }, { 3.60, 0.55, 71 }, { 4.20, 0.55, 74 }, { 4.80, 0.55, 79 }, // melody over a low G
+        };
+        const double total = 5.9;
+        std::vector<float> x ((size_t) (total * sr), 0.0f);
+        {
+            PianoSynth piano;
+            piano.prepare (sr);
+            const int block = 32;
+            for (int i = 0; i < (int) x.size(); i += block)
+            {
+                const double t0 = (double) i / sr, t1 = (double) (i + block) / sr;
+                for (auto& p : score)
+                {
+                    if (p.t >= t0 && p.t < t1) piano.noteOn (p.m, 0.8f);
+                    if (p.t + p.d >= t0 && p.t + p.d < t1) piano.noteOff (p.m);
+                }
+                float* ch[] = { x.data() + i };
+                piano.render (ch, 1, juce::jmin (block, (int) x.size() - i));
+            }
+        }
+        const auto r = analyzePolyphonic (x.data(), (int) x.size(), sr);
+        const auto& a = r.analysis;
+        check (a.poly && ! r.notes.empty(), "polyphonic analysis finds notes", (double) r.notes.size());
+
+        auto sounding = [&] (const Note& n, double t) { return t >= n.inStart (a.hop) / sr && t < n.inEnd (a.hop) / sr; };
+        int found = 0;
+        for (auto& p : score)
+        {
+            const double mid = p.t + 0.5 * p.d;
+            for (auto& n : r.notes)
+                if (sounding (n, mid) && std::abs (n.origCenter - (float) p.m) < 0.5f) { ++found; break; }
+        }
+        int real = 0;
+        for (auto& n : r.notes)
+        {
+            const double mid = 0.5 * (n.inStart (a.hop) + n.inEnd (a.hop)) / sr;
+            for (auto& p : score)
+                if (mid >= p.t && mid < p.t + p.d + 0.15 && std::abs (n.origCenter - (float) p.m) < 0.5f) { ++real; break; }
+        }
+        check (found >= (int) score.size() - 2, "finds the notes of chords (recall)", (double) found / (double) score.size());
+        check (real >= (int) (0.6 * (double) r.notes.size()), "few phantom notes (precision)", (double) real / (double) r.notes.size());
+
+        // the model detector at the default sensitivity: every note of the score at its pitch, few others
+        {
+            const float shownFrom = polyConfidenceThreshold (kPolyDefaultSensitivity);
+            int foundShown = 0, realShown = 0, shown = 0;
+            float worstCents = 0.0f;
+            for (auto& p : score)
+                for (auto& n : r.notes)
+                    if (n.polyConf >= shownFrom && sounding (n, p.t + 0.5 * p.d) && std::abs (n.origCenter - (float) p.m) < 0.5f)
+                    {
+                        ++foundShown;
+                        worstCents = juce::jmax (worstCents, 100.0f * std::abs (n.origCenter - (float) p.m));
+                        break;
+                    }
+            for (auto& n : r.notes)
+            {
+                if (n.polyConf < shownFrom) continue;
+                ++shown;
+                const double mid = 0.5 * (n.inStart (a.hop) + n.inEnd (a.hop)) / sr;
+                for (auto& p : score)
+                    if (mid >= p.t && mid < p.t + p.d + 0.15 && std::abs (n.origCenter - (float) p.m) < 0.5f) { ++realShown; break; }
+            }
+            check (foundShown == (int) score.size(), "model: every chord note shown at the default sensitivity", foundShown);
+            check (realShown * 5 >= shown * 4, "model: at least 80% of the notes shown are real", (double) realShown / juce::jmax (1, shown));
+            check (worstCents < 15.0f, "model: note centres within 15 cents of the keys", worstCents);
+        }
+        // confidence contract: polyConf in (0, 1]; the threshold falls as sensitivity rises, so each setting shows
+        // a superset of the one below; the default threshold is 0.5 and 1 shows every candidate
+        {
+            bool inRange = true;
+            float lowest = 1.0f;
+            for (auto& n : r.notes)
+            {
+                inRange = inRange && n.polyConf > 0.0f && n.polyConf <= 1.0f;
+                lowest = juce::jmin (lowest, n.polyConf);
+            }
+            check (inRange, "every polyphonic note has a confidence in (0, 1]", (double) r.notes.size());
+            bool nested = true;
+            for (int i = 1; i <= 100; ++i)
+            {
+                const float lo = polyConfidenceThreshold ((float) (i - 1) / 100.0f), hi = polyConfidenceThreshold ((float) i / 100.0f);
+                nested = nested && hi <= lo;
+                for (auto& n : r.notes)
+                    nested = nested && (n.polyConf < lo || n.polyConf >= hi); // shown at the lower setting -> shown at the higher
+            }
+            check (nested && std::abs (polyConfidenceThreshold (kPolyDefaultSensitivity) - 0.5f) < 1.0e-6f && polyConfidenceThreshold (1.0f) <= lowest
+                       && polyConfidenceThreshold (0.0f) > 0.9f,
+                   "sensitivity threshold monotonic, 0.5 at the default, all candidates at 1", (double) lowest);
+            // the classical fallback keeps the same contract
+            PolySettings classical;
+            classical.useModel = false;
+            const auto rc = analyzePolyphonic (x.data(), (int) x.size(), sr, nullptr, nullptr, classical);
+            int sure = 0;
+            bool classicalOk = ! rc.notes.empty();
+            for (auto& n : rc.notes)
+            {
+                classicalOk = classicalOk && n.polyConf > 0.0f && n.polyConf <= 1.0f;
+                sure += n.polyConf >= 0.5f ? 1 : 0;
+            }
+            check (classicalOk && sure > 0, "classical detector: notes with confidences, a sure set", (double) sure);
+        }
+
+        // level of a pure frequency over a stretch of the audio, in dB
+        auto levelDb = [&] (const std::vector<float>& y, double t0, double t1, double hz)
+        {
+            const int s0 = (int) (t0 * sr), s1 = (int) (t1 * sr);
+            double re = 0.0, im = 0.0, wsum = 0.0;
+            for (int i = s0; i < s1; ++i)
+            {
+                const double w = 0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * (i - s0) / (s1 - s0));
+                re += y[(size_t) i] * w * std::cos (2.0 * juce::MathConstants<double>::pi * hz * i / sr);
+                im -= y[(size_t) i] * w * std::sin (2.0 * juce::MathConstants<double>::pi * hz * i / sr);
+                wsum += w;
+            }
+            return 20.0 * std::log10 (std::sqrt (re * re + im * im) / wsum + 1.0e-12);
+        };
+        auto hz = [] (double m) { return 440.0 * std::pow (2.0, (m - 69.0) / 12.0); };
+        auto findNote = [&] (const std::vector<Note>& ns, double t, int m)
+        {
+            for (size_t i = 0; i < ns.size(); ++i)
+                if (sounding (ns[i], t) && std::abs (ns[i].origCenter - (float) m) < 0.5f) return (int) i;
+            return -1;
+        };
+
+        std::vector<const float*> in { x.data() };
+        std::vector<std::vector<float>> out;
+        renderPolyphonic (in, a, r.notes, out);
+        float worst = 0.0f;
+        for (size_t i = 0; i < x.size(); ++i) worst = juce::jmax (worst, std::abs (out[0][i] - x[i]));
+        check (worst == 0.0f, "unedited polyphonic take renders unchanged", worst);
+
+        // move the E of the C major chord down to E flat
+        auto edited = r.notes;
+        const int e4 = findNote (edited, 0.8, 64);
+        check (e4 >= 0, "the E of the C major chord is a note of its own", e4);
+        if (e4 >= 0)
+        {
+            edited[(size_t) e4].pitchOffset = -1.0f;
+            renderPolyphonic (in, a, edited, out);
+            const double eBefore = levelDb (x, 0.45, 1.35, hz (64)), eAfter = levelDb (out[0], 0.45, 1.35, hz (64));
+            const double ebBefore = levelDb (x, 0.45, 1.35, hz (63)), ebAfter = levelDb (out[0], 0.45, 1.35, hz (63));
+            check (eAfter < eBefore - 20.0, "E lifted out of the chord (dB lower)", eBefore - eAfter);
+            check (ebAfter > ebBefore + 20.0 && std::abs (ebAfter - eBefore) < 4.0, "E flat sounds in its place, as loud (dB)", ebAfter - eBefore);
+            double otherChange = 0.0;
+            for (int m : { 60, 67 })
+                otherChange = juce::jmax (otherChange, std::abs (levelDb (out[0], 0.45, 1.35, hz (m)) - levelDb (x, 0.45, 1.35, hz (m))));
+            check (otherChange < 1.0, "C and G of the chord untouched (dB change)", otherChange);
+
+            // the next chord's E is a separate strike and stays where it was
+            const double nextE = std::abs (levelDb (out[0], 2.3, 3.0, hz (64)) - levelDb (x, 2.3, 3.0, hz (64)));
+            check (nextE < 1.0, "the next chord is not affected (dB change)", nextE);
+
+            // rendering only part of the take gives exactly the same samples
+            std::vector<std::vector<float>> part { std::vector<float> (x.size(), 0.0f) };
+            const int b0 = (int) (0.6 * sr), b1 = (int) (1.1 * sr);
+            renderPolyphonic (in, a, edited, part, b0, b1);
+            float d = 0.0f;
+            for (int i = b0; i < b1; ++i) d = juce::jmax (d, std::abs (part[0][(size_t) i] - out[0][(size_t) i]));
+            check (d == 0.0f, "partial polyphonic render matches the full render", d);
+        }
+
+        // mute the G of the A minor 7 chord; change the level of its A
+        auto muted = r.notes;
+        const int g4 = findNote (muted, 2.5, 67), a3 = findNote (muted, 2.5, 57);
+        if (g4 >= 0) muted[(size_t) g4].muted = true;
+        if (a3 >= 0) muted[(size_t) a3].gainDb = -6.0f;
+        check (g4 >= 0 && a3 >= 0, "the G and A of the A minor 7 chord are notes of their own", (double) (g4 >= 0) + (a3 >= 0));
+        renderPolyphonic (in, a, muted, out);
+        const double gDrop = levelDb (x, 2.1, 3.0, hz (67)) - levelDb (out[0], 2.1, 3.0, hz (67));
+        const double aDrop = levelDb (x, 2.1, 3.0, hz (57)) - levelDb (out[0], 2.1, 3.0, hz (57));
+        check (gDrop > 20.0, "muted note's fundamental gone from the chord (dB lower)", gDrop);
+        check (std::abs (aDrop - 6.0) < 2.0, "note level change inside a chord (dB)", aDrop);
+
+        // the engine: algorithm switch, edits saved with the project
+        Engine eng;
+        eng.setPolyphonic (true);
+        eng.loadTakeBlocking (x, sr, 0);
+        auto ens = eng.getNotes();
+        // the engine shows the candidates that pass the default sensitivity
+        const auto shown = polyVisibleNotes (r.notes, {}, {}, kPolyDefaultSensitivity, a.hop);
+        check (eng.getAnalysis() != nullptr && eng.getAnalysis()->poly && ens.size() == shown.size(), "engine detects polyphonic takes", (double) ens.size());
+        const int ee = findNote (ens, 0.8, 64);
+        if (ee >= 0)
+        {
+            ens[(size_t) ee].pitchOffset = -1.0f;
+            eng.pushUndo();
+            eng.setNotes (ens);
+            eng.renderBlocking();
+            const auto rendered = eng.getRenderedCopy();
+            check (levelDb (rendered[0], 0.45, 1.35, hz (63)) > levelDb (x, 0.45, 1.35, hz (63)) + 20.0, "engine renders the polyphonic edit", 1.0);
+
+            const auto tree = eng.saveState();
+            Engine eng2;
+            eng2.loadState (tree);
+            eng2.renderBlocking();
+            const auto again = eng2.getRenderedCopy();
+            float diff = 0.0f;
+            for (size_t i = 0; i < again[0].size() && i < rendered[0].size(); ++i) diff = juce::jmax (diff, std::abs (again[0][i] - rendered[0][i]));
+            check (eng2.isPolyphonic() && eng2.getNotes().size() == ens.size() && diff < 1.0e-4f,
+                   "polyphonic take and its edits reload from the project", diff);
+
+            // switching back to melodic re-detects the take as one voice
+            eng2.setPolyphonic (false);
+            eng2.waitUntilIdle (20000);
+            check (eng2.getAnalysis() != nullptr && ! eng2.getAnalysis()->poly, "switching algorithm re-detects the take", 1.0);
+        }
+    }
+
+    std::printf ("== polyphonic mode: timing, stretch, attack, formant\n");
+    {
+        struct PN { double t, d; int m; };
+        const std::vector<PN> score {
+            { 0.20, 1.30, 60 }, { 0.20, 1.30, 64 }, { 0.20, 1.30, 67 }, // C major
+            { 1.90, 1.10, 48 }, { 2.30, 0.50, 76 },                     // a lone E5 over a held C3
+            { 3.30, 1.20, 57 }, { 3.30, 1.20, 64 },                     // A3 + E4, then room to stretch
+        };
+        const double total = 6.6;
+        std::vector<float> x ((size_t) (total * sr), 0.0f);
+        {
+            PianoSynth piano;
+            piano.prepare (sr);
+            const int block = 32;
+            for (int i = 0; i < (int) x.size(); i += block)
+            {
+                const double t0 = (double) i / sr, t1 = (double) (i + block) / sr;
+                for (auto& p : score)
+                {
+                    if (p.t >= t0 && p.t < t1) piano.noteOn (p.m, 0.8f);
+                    if (p.t + p.d >= t0 && p.t + p.d < t1) piano.noteOff (p.m);
+                }
+                float* ch[] = { x.data() + i };
+                piano.render (ch, 1, juce::jmin (block, (int) x.size() - i));
+            }
+        }
+        const auto r = analyzePolyphonic (x.data(), (int) x.size(), sr);
+        const auto& a = r.analysis;
+        auto levelDb = [&] (const std::vector<float>& y, double t0, double t1, double hz)
+        {
+            const int s0 = (int) (t0 * sr), s1 = (int) (t1 * sr);
+            double re = 0.0, im = 0.0, wsum = 0.0;
+            for (int i = s0; i < s1; ++i)
+            {
+                const double w = 0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * (i - s0) / (s1 - s0));
+                re += y[(size_t) i] * w * std::cos (2.0 * juce::MathConstants<double>::pi * hz * i / sr);
+                im -= y[(size_t) i] * w * std::sin (2.0 * juce::MathConstants<double>::pi * hz * i / sr);
+                wsum += w;
+            }
+            return 20.0 * std::log10 (std::sqrt (re * re + im * im) / wsum + 1.0e-12);
+        };
+        // energy of the first difference: weighs the bright strike above the low partials
+        auto brightDb = [&] (const std::vector<float>& y, double t0, double t1)
+        {
+            double e = 0.0;
+            for (int i = (int) (t0 * sr); i < (int) (t1 * sr); ++i)
+            {
+                const double d = (double) y[(size_t) i] - y[(size_t) i - 1];
+                e += d * d;
+            }
+            return 10.0 * std::log10 (e + 1.0e-20);
+        };
+        auto hz = [] (double m) { return 440.0 * std::pow (2.0, (m - 69.0) / 12.0); };
+        auto findNote = [&] (double t, int m)
+        {
+            for (size_t i = 0; i < r.notes.size(); ++i)
+            {
+                const auto& n = r.notes[i];
+                if (t >= n.inStart (a.hop) / sr && t < n.inEnd (a.hop) / sr && std::abs (n.origCenter - (float) m) < 0.5f) return (int) i;
+            }
+            return -1;
+        };
+        std::vector<const float*> in { x.data() };
+        std::vector<std::vector<float>> out;
+        const int e4 = findNote (0.8, 64), e5 = findNote (2.5, 76), a3 = findNote (3.8, 57);
+        check (e4 >= 0 && e5 >= 0 && a3 >= 0, "test notes found", (double) (e4 >= 0) + (e5 >= 0) + (a3 >= 0));
+
+        if (e4 >= 0)
+        {
+            // move the E of the C major chord 200 ms later
+            auto ns = r.notes;
+            auto& n = ns[(size_t) e4];
+            check (! polyNoteEdited (n, a.hop), "unmoved note is not edited", 0.0);
+            n.outStart += 0.2 * sr;
+            n.outEnd += 0.2 * sr;
+            check (polyNoteEdited (n, a.hop) && polyNoteMoved (n, a.hop), "moved note counts as edited", 1.0);
+            const auto reach = polyNoteReach (a, n);
+            check (reach.first <= (int) n.inStart (a.hop) && reach.second >= (int) (n.outEnd + 0.3 * sr), "reach covers old and new place", 1.0);
+            renderPolyphonic (in, a, ns, out);
+            const auto moved = out[0];
+            const double on = n.inStart (a.hop) / sr;
+            const double early = levelDb (x, on + 0.03, on + 0.18, hz (64));
+            const double left = early - levelDb (moved, on + 0.03, on + 0.18, hz (64));
+            const double arrived = levelDb (moved, on + 0.23, on + 0.38, hz (64)) - early;
+            check (left > 15.0, "moved note leaves its old place (dB lower)", left);
+            check (std::abs (arrived) < 2.0, "moved note sounds at its new place, as loud (dB)", arrived);
+            double others = 0.0;
+            for (int m : { 60, 67 })
+                others = juce::jmax (others, std::abs (levelDb (moved, 0.3, 1.4, hz (m)) - levelDb (x, 0.3, 1.4, hz (m))));
+            check (others < 0.5, "other chord notes untouched by the move (dB)", others);
+
+            std::vector<std::vector<float>> part { std::vector<float> (x.size(), 0.0f) };
+            const int b0 = (int) (0.5 * sr), b1 = (int) (0.9 * sr);
+            renderPolyphonic (in, a, ns, part, b0, b1);
+            float d = 0.0f;
+            for (int i = b0; i < b1; ++i) d = juce::jmax (d, std::abs (part[0][(size_t) i] - moved[(size_t) i]));
+            check (d == 0.0f, "partial render of a moved note matches the full render", d);
+
+            // move + pitch: the note arrives at the new pitch
+            n.pitchOffset = 2.0f;
+            renderPolyphonic (in, a, ns, out);
+            const double fs = levelDb (out[0], on + 0.23, on + 0.38, hz (66)) - early;
+            check (std::abs (fs) < 3.0 && levelDb (out[0], on + 0.23, on + 0.38, hz (64)) < early - 15.0, "moved and re-pitched note (dB)", fs);
+
+            // moved off the start of the take: clamped, no garbage
+            n.pitchOffset = 0.0f;
+            n.outStart = n.inStart (a.hop) - 1.0 * sr;
+            n.outEnd = n.inEnd (a.hop) - 1.0 * sr;
+            renderPolyphonic (in, a, ns, out);
+            bool finite = out[0].size() == x.size();
+            for (float v : out[0]) finite = finite && std::isfinite (v) && std::abs (v) < 4.0f;
+            check (finite, "note moved before the take start renders clamped", 1.0);
+
+            // formant: the note's spectral envelope moves, its pitch does not
+            ns = r.notes;
+            ns[(size_t) e4].formant = 5.0f;
+            check (polyNoteEdited (ns[(size_t) e4]), "formant edit counts as edited", 1.0);
+            renderPolyphonic (in, a, ns, out);
+            auto tilt = [&] (const std::vector<float>& y)
+            {
+                double s = 0.0;
+                for (int h : { 3, 4, 5 }) s += levelDb (y, 0.4, 1.3, h * hz (64)) - levelDb (y, 0.4, 1.3, hz (64));
+                return s / 3.0;
+            };
+            const double up = tilt (out[0]) - tilt (x);
+            const double f0Change = std::abs (levelDb (out[0], 0.4, 1.3, hz (64)) - levelDb (x, 0.4, 1.3, hz (64)));
+            check (up > 2.0 && f0Change < 1.0, "formant +5: upper partials of the note louder (dB)", up);
+            ns[(size_t) e4].formant = -5.0f;
+            renderPolyphonic (in, a, ns, out);
+            const double down = tilt (out[0]) - tilt (x);
+            check (down < -2.0, "formant -5: upper partials of the note softer (dB)", down);
+        }
+
+        if (a3 >= 0)
+        {
+            // stretch the A3 to 1.5 times its length
+            auto ns = r.notes;
+            auto& n = ns[(size_t) a3];
+            const double is = n.inStart (a.hop), ie = n.inEnd (a.hop);
+            n.outEnd = n.outStart + 1.5 * (ie - is);
+            renderPolyphonic (in, a, ns, out);
+            // the stretched note follows the original decay, read at the slower rate (no dropouts, no phasing)
+            const double keep = juce::jmin (polyWindowSize (sr) / 2.0, 0.3 * (ie - is));
+            double worst = 0.0;
+            for (double t = is / sr + 0.15; t < n.outEnd / sr - 0.15; t += 0.05)
+            {
+                const double tin = (is + keep + (t * sr - is - keep) / 1.5) / sr;
+                worst = juce::jmax (worst, std::abs (levelDb (out[0], t - 0.05, t + 0.05, hz (57)) - levelDb (x, tin - 0.05, tin + 0.05, hz (57))));
+            }
+            check (worst < 3.0, "stretched note follows its own decay at the slower rate (dB)", worst);
+            const double longer = levelDb (out[0], ie / sr + 0.1, n.outEnd / sr - 0.05, hz (57)) - levelDb (x, ie / sr + 0.1, n.outEnd / sr - 0.05, hz (57));
+            check (longer > 10.0, "stretched note sounds past its old end (dB)", longer);
+            const double e4Change = std::abs (levelDb (out[0], 3.4, 4.4, hz (64)) - levelDb (x, 3.4, 4.4, hz (64)));
+            check (e4Change < 0.5, "the other note of the dyad is untouched (dB)", e4Change);
+
+            // phases are propagated from the note's own start, so any range renders the same samples
+            std::vector<std::vector<float>> part { std::vector<float> (x.size(), 0.0f) };
+            const int b0 = (int) (4.3 * sr), b1 = (int) (4.7 * sr);
+            n.pitchOffset = -1.0f;
+            renderPolyphonic (in, a, ns, out);
+            renderPolyphonic (in, a, ns, part, b0, b1);
+            float d = 0.0f;
+            for (int i = b0; i < b1; ++i) d = juce::jmax (d, std::abs (part[0][(size_t) i] - out[0][(size_t) i]));
+            check (d == 0.0f, "partial render of a stretched, re-pitched note matches the full render", d);
+        }
+
+        if (e5 >= 0)
+        {
+            // mute the lone E5: its strike goes with it, the held C3 stays. The strike is shared by the notes that
+            // start with it, so first delete what note assignment would: the model also reports a C4 (the held C3's
+            // octave) starting with the E5, and some weak candidates
+            std::vector<Note> ns;
+            int e5Kept = -1;
+            for (size_t i = 0; i < r.notes.size(); ++i)
+            {
+                const auto& q = r.notes[i];
+                bool played = false;
+                for (auto& p : score)
+                    played = played || (std::abs (q.inStart (a.hop) / sr - p.t) < 0.1 && std::abs (q.origCenter - (float) p.m) < 0.5f);
+                if (! played) continue;
+                if ((int) i == e5) e5Kept = (int) ns.size();
+                ns.push_back (q);
+            }
+            check (e5Kept >= 0, "the E5 is among the played notes", e5Kept);
+            ns[(size_t) juce::jmax (0, e5Kept)].muted = true;
+            renderPolyphonic (in, a, ns, out);
+            const double on = ns[(size_t) juce::jmax (0, e5Kept)].inStart (a.hop) / sr;
+            // (removing only the muted note's partials leaves about +0.5 dB here, the recording has +2.3 dB)
+            const double before = brightDb (x, on - 0.035, on - 0.005);
+            const double strikeOut = brightDb (out[0], on, on + 0.03) - before;
+            check (strikeOut < -1.0, "muted note's strike is gone (dB over the held note)", strikeOut);
+            const double c3 = std::abs (levelDb (out[0], 2.4, 2.9, hz (48)) - levelDb (x, 2.4, 2.9, hz (48)));
+            check (c3 < 0.5, "held note under the muted one untouched (dB)", c3);
+        }
+
+        // the engine re-renders both the old and the new place of a moved note
+        if (e4 >= 0)
+        {
+            Engine eng;
+            eng.setPolyphonic (true);
+            eng.loadTakeBlocking (x, sr, 0);
+            auto ens = eng.getNotes();
+            // the engine shows only the candidates above the sensitivity threshold: find the E4 among them
+            int s4 = -1;
+            for (size_t i = 0; i < ens.size(); ++i)
+                if (ens[i].startFrame == r.notes[(size_t) e4].startFrame && ens[i].origCenter == r.notes[(size_t) e4].origCenter)
+                    s4 = (int) i;
+            if (s4 >= 0)
+            {
+                const size_t e4s = (size_t) s4;
+                ens[e4s].gainDb = -3.0f;
+                eng.setNotes (ens);
+                eng.renderBlocking();
+                ens[e4s].outStart += 0.3 * sr;
+                ens[e4s].outEnd += 0.3 * sr;
+                eng.setNotes (ens);
+                eng.renderBlocking();
+                const auto rendered = eng.getRenderedCopy();
+                renderPolyphonic (in, a, ens, out);
+                float d = 0.0f;
+                for (size_t i = 0; i < x.size() && i < rendered[0].size(); ++i) d = juce::jmax (d, std::abs (rendered[0][i] - out[0][i]));
+                check (d < 1.0e-6f, "engine renders a moved poly note like a full render", d);
+            }
+            else
+                check (false, "engine shows the E4 of the chord", (double) ens.size());
+        }
+    }
+
+    std::printf ("== reference tuning (A4 other than 440 Hz)\n");
+    {
+        const float c432 = refHzToCents (432.0f), off = c432 * 0.01f;
+        check (std::abs (c432 + 31.77f) < 0.01f && std::abs (refCentsToHz (c432) - 432.0f) < 1e-3f, "432 Hz = -31.77 cents and back", c432);
+        Scale sc = Scale::fromPreset (0, 0);
+        sc.refCents = c432;
+        check (std::abs (sc.snap (60.1f) - (60.0f + off)) < 1e-4f && std::abs (sc.snap (59.0f) - (59.0f + off)) < 1e-4f
+                   && std::abs (sc.snap (59.4f) - (60.0f + off)) < 1e-4f, // 59.4 is nearer C4 at 432 than B3 at 432
+               "chromatic snap lands on the 432 Hz notes", sc.snap (60.1f));
+        check (std::abs (sc.nearestNote (59.75f) - (60.0f + off)) < 1e-4f && sc.noteNumber (59.69f) == 60
+                   && std::abs (sc.centsOff (60.0f + off + 0.1f) - 10.0f) < 0.01f,
+               "names and cents follow the reference tuning", sc.centsOff (60.0f + off + 0.1f));
+        Scale cTriad { 0, 0, (1u << 0) | (1u << 4) | (1u << 7), 50.0f }; // C/E/G, a quarter tone sharp
+        check (std::abs (cTriad.snap (61.9f) - 60.5f) < 1e-4f && std::abs (cTriad.snap (64.7f) - 64.5f) < 1e-4f
+                   && std::abs (cTriad.snap (66.3f) - 67.5f) < 1e-4f,
+               "picked notes keep working with a shifted tuning", cTriad.snap (61.9f));
+        Scale std440 = Scale::fromPreset (0, 1);
+        check (std440.snap (60.8f) == 60.0f && std440.snap (61.2f) == 62.0f && std440.nearestNote (60.4f) == 60.0f && std440.centsOff (60.3f) > 29.9f,
+               "440 Hz (0 cents) behaves exactly as before", std440.snap (61.2f));
+
+        // C major at 432 Hz (the take's C is 30 c sharp of 440, i.e. 62 c sharp of 432: chromatically that is C#)
+        Scale major432 = Scale::fromPreset (0, 1);
+        major432.refCents = c432;
+        auto e = notes;
+        for (auto& n : e) n.selected = true;
+        correctPitch (e, 1.0f, 0.0f, &major432);
+        check (std::abs (e[(size_t) iC].center() - (60.0f + off)) < 1e-4f && std::abs (e[(size_t) iE].center() - (64.0f + off)) < 1e-4f,
+               "correct pitch tunes to C major at A4 = 432 Hz", e[(size_t) iC].center());
+
+        // live (C major): a held note 40 cents sharp of 440 lands on C4 of the reference tuning, for both engines
+        std::vector<SynthNote> held { { 0.05, 1.4, 60.4f, 0.0f, 0.0f, false } };
+        auto lx = synthPhrase (sr, held, 1.5);
+        for (const float cents : { c432, refHzToCents (442.0f) })
+            for (const bool lowLat : { false, true })
+            {
+                LiveTuner tuner;
+                tuner.prepare (sr, 90.0f);
+                LiveTuner::Params p;
+                p.scale = Scale::fromPreset (0, 1);
+                p.scale.refCents = cents;
+                p.retuneMs = 0.0f;
+                p.lowLatency = lowLat;
+                std::vector<float> ly (lx.size());
+                for (size_t i = 0; i < lx.size(); i += 512)
+                    tuner.process (lx.data() + i, ly.data() + i, (int) juce::jmin ((size_t) 512, lx.size() - i), p);
+                const int lat = tuner.latencySamples (lowLat);
+                std::vector<float> aligned (ly.begin() + lat, ly.end());
+                const auto pout = pitchIn (analyzeTake (aligned.data(), (int) aligned.size(), sr).analysis, 0.3, 1.2);
+                const auto what = juce::String ("  live (") + (lowLat ? "low latency" : "high quality") + ") tunes to A4 = "
+                                  + juce::String (refCentsToHz (cents), 0) + " Hz";
+                check (std::abs (pout.mean - (60.0f + cents * 0.01f)) < 0.08f, what.toRawUTF8(), pout.mean);
+            }
+
+        PianoSynth piano;
+        piano.prepare (sr);
+        piano.setTuningCents (c432);
+        std::vector<float> buf ((size_t) (sr * 0.7), 0.0f);
+        float* ch[] = { buf.data() };
+        piano.noteOn (69);
+        piano.render (ch, 1, (int) buf.size());
+        const auto pa = pitchIn (analyzeTake (buf.data(), (int) buf.size(), sr).analysis, 0.08, 0.6);
+        check (std::abs (pa.mean - (69.0f + off)) < 0.12f, "piano A4 sounds at 432 Hz", pa.mean);
     }
 
     std::printf ("== live auto-tune (per voice range)\n");
@@ -1816,6 +2326,432 @@ int main()
         check (std::abs (pv[7] - r[(size_t) (0.5 * sr) + 7]) < 1e-5f, "moving the marker back jumps the preview back", pv[7]);
     }
 
+    std::printf ("== polyphonic: note assignment, split / merge, timing\n");
+    {
+        // a C major chord, then a G3 struck twice; silence at the end
+        struct PN { double t, d; int m; };
+        const std::vector<PN> score { { 0.2, 1.2, 60 }, { 0.2, 1.2, 64 }, { 0.2, 1.2, 67 }, { 2.0, 0.6, 55 }, { 2.6, 0.8, 55 } };
+        std::vector<float> px ((size_t) (5.0 * sr), 0.0f);
+        {
+            PianoSynth piano;
+            piano.prepare (sr);
+            for (int i = 0; i < (int) px.size(); i += 32)
+            {
+                const double t0 = (double) i / sr, t1 = (double) (i + 32) / sr;
+                for (auto& p : score)
+                {
+                    if (p.t >= t0 && p.t < t1) piano.noteOn (p.m, 0.8f);
+                    if (p.t + p.d >= t0 && p.t + p.d < t1) piano.noteOff (p.m);
+                }
+                float* ch[] = { px.data() + i };
+                piano.render (ch, 1, juce::jmin (32, (int) px.size() - i));
+            }
+        }
+        Engine eng;
+        eng.setPolyphonic (true);
+        eng.loadTakeBlocking (px, sr, 0);
+        const auto pa = eng.getAnalysis();
+        const auto orig = eng.getNotes();
+        const int hop = pa != nullptr ? pa->hop : 256;
+        auto findAt = [&] (const std::vector<Note>& ns, double t, float m)
+        {
+            for (size_t i = 0; i < ns.size(); ++i)
+                if (t * sr >= ns[i].inStart (hop) && t * sr < ns[i].inEnd (hop) && std::abs (ns[i].origCenter - m) < 0.5f) return (int) i;
+            return -1;
+        };
+        const int iE = findAt (orig, 0.8, 64.0f);
+        check (pa != nullptr && pa->poly && iE >= 0, "chord take detected with its E", iE);
+        if (pa != nullptr && iE >= 0)
+        {
+            const auto& a = *pa;
+            auto sorted = [] (const std::vector<Note>& ns)
+            {
+                for (size_t i = 1; i < ns.size(); ++i) if (ns[i].startFrame < ns[i - 1].startFrame) return false;
+                return true;
+            };
+            auto curvesOk = [] (const Note& n)
+            {
+                return (int) n.polyMidi.size() == n.endFrame - n.startFrame && n.polyAmp.size() == n.polyMidi.size();
+            };
+
+            // split: the curves are sliced at the frame; merge joins the halves back, exactly
+            const Note& e = orig[(size_t) iE];
+            auto sp = orig;
+            for (auto& n : sp) n.selected = false;
+            const int mid = (e.startFrame + e.endFrame) / 2;
+            const bool didSplit = splitNote (sp, iE, mid, a);
+            const int iL = findAt (sp, (e.startFrame + 1) * (double) hop / sr, 64.0f), iR = findAt (sp, (mid + 1) * (double) hop / sr, 64.0f);
+            bool sliced = didSplit && sp.size() == orig.size() + 1 && iL >= 0 && iR >= 0 && iL != iR && sorted (sp);
+            if (sliced)
+            {
+                const auto& L = sp[(size_t) iL];
+                const auto& R = sp[(size_t) iR];
+                sliced = curvesOk (L) && curvesOk (R) && L.endFrame == mid && R.startFrame == mid && L.outEnd == R.outStart;
+                for (int k = e.startFrame; sliced && k < e.endFrame; ++k)
+                {
+                    const auto& h = k < mid ? L : R;
+                    sliced = h.polyMidi[(size_t) (k - h.startFrame)] == e.polyMidi[(size_t) (k - e.startFrame)]
+                             && h.polyAmp[(size_t) (k - h.startFrame)] == e.polyAmp[(size_t) (k - e.startFrame)];
+                }
+            }
+            check (sliced, "poly split slices the note's own pitch and level curves", (double) sp.size() - (double) orig.size());
+            if (sliced)
+            {
+                check (polyMergePartner (sp, iL, a) == iR, "merge finds the other half (same pitch, touching)", polyMergePartner (sp, iL, a));
+                auto mg = sp;
+                mergeWithNext (mg, iL, a);
+                const int iM = findAt (mg, 0.8, 64.0f);
+                check (mg.size() == orig.size() && iM >= 0 && mg[(size_t) iM].polyMidi == e.polyMidi && mg[(size_t) iM].polyAmp == e.polyAmp
+                           && mg[(size_t) iM].endFrame == e.endFrame && std::abs (mg[(size_t) iM].center() - polyCenter (e)) < 1.0e-4f
+                           && mg[(size_t) iM].pitchOffset == 0.0f,
+                       "poly merge restores the note and its curves", (double) mg.size());
+            }
+
+            // merge skips the next note in the list when it is another chord note
+            {
+                Analysis fa;
+                fa.poly = true;
+                fa.hop = hop;
+                fa.sampleRate = sr;
+                fa.numSamples = 200 * hop;
+                auto mk = [&] (int s, int en, float m)
+                {
+                    Note n;
+                    n.startFrame = s; n.endFrame = en; n.origCenter = m;
+                    n.polyMidi.assign ((size_t) (en - s), m);
+                    n.polyAmp.assign ((size_t) (en - s), 0.5f);
+                    n.outStart = n.inStart (hop); n.outEnd = n.inEnd (hop);
+                    return n;
+                };
+                std::vector<Note> fn { mk (0, 50, 60.0f), mk (10, 100, 67.0f), mk (52, 90, 60.1f), mk (60, 120, 60.0f) };
+                check (polyMergePartner (fn, 0, fa) == 2 && ! canMergeWithNext (fn, 1, fa), "merge picks the touching note of the same pitch", polyMergePartner (fn, 0, fa));
+                mergeWithNext (fn, 0, fa);
+                check (fn.size() == 3 && fn[0].endFrame == 90 && curvesOk (fn[0]) && fn[1].origCenter == 67.0f && fn[1].endFrame == 100
+                           && std::abs (fn[0].polyMidi[51] - 60.05f) < 0.06f && fn[0].outEnd == 90.0 * hop,
+                       "merged note spans both, gap bridged, the chord note untouched", (double) fn.size());
+            }
+
+            // time: a poly note moves and stretches on its own, the rest of the chord stays put
+            {
+                auto init = orig;
+                for (auto& n : init) n.selected = false;
+                init[(size_t) iE].selected = true;
+                auto mv = init;
+                movePolyNotesInTime (mv, init, 0.3 * sr, a);
+                bool others = true;
+                for (size_t i = 0; i < mv.size(); ++i)
+                    if ((int) i != iE) others = others && mv[i].outStart == init[i].outStart && mv[i].outEnd == init[i].outEnd;
+                check (others && std::abs (mv[(size_t) iE].outStart - (e.outStart + 0.3 * sr)) < 1.0e-6
+                           && std::abs (mv[(size_t) iE].outEnd - (e.outEnd + 0.3 * sr)) < 1.0e-6,
+                       "poly move sets outStart/outEnd of that note only", (mv[(size_t) iE].outStart - e.outStart) / sr);
+                moveNotesInTime (mv, init, -10.0 * sr, a); // the generic entry point dispatches to the poly version
+                check (mv[(size_t) iE].outStart == 0.0 && std::abs ((mv[(size_t) iE].outEnd - mv[(size_t) iE].outStart) - (e.outEnd - e.outStart)) < 1.0e-6,
+                       "poly move stops at the start of the take, length kept", mv[(size_t) iE].outStart);
+                auto st = init;
+                stretchNoteEdge (st, init, iE, false, 0.25 * sr, a);
+                others = true;
+                for (size_t i = 0; i < st.size(); ++i)
+                    if ((int) i != iE) others = others && st[i].outStart == init[i].outStart && st[i].outEnd == init[i].outEnd;
+                check (others && st[(size_t) iE].outStart == e.outStart && std::abs (st[(size_t) iE].outEnd - (e.outEnd + 0.25 * sr)) < 1.0e-6,
+                       "poly stretch moves only that note's end", (st[(size_t) iE].outEnd - e.outEnd) / sr);
+                stretchNoteEdge (st, init, iE, true, 5.0 * sr, a);
+                check (std::abs ((st[(size_t) iE].outEnd - st[(size_t) iE].outStart) - minNoteSamples (a)) < 1.0e-6, "poly stretch keeps the minimum length",
+                       (st[(size_t) iE].outEnd - st[(size_t) iE].outStart) / sr);
+                auto q = init;
+                const double grid = 0.5 * sr;
+                quantizeTime (q, grid, 0.0, 1.0f, a);
+                others = true;
+                for (size_t i = 0; i < q.size(); ++i)
+                    if ((int) i != iE) others = others && q[i].outStart == init[i].outStart;
+                check (others && std::abs (q[(size_t) iE].outStart - std::round (q[(size_t) iE].outStart / grid) * grid) < 1.0e-6
+                           && std::abs ((q[(size_t) iE].outEnd - q[(size_t) iE].outStart) - (e.outEnd - e.outStart)) < 1.0e-6,
+                       "quantize time moves a poly note onto the grid, keeping its length", q[(size_t) iE].outStart / sr);
+            }
+
+            // assignment: the level of an added note is measured from the audio
+            const AudioSpan whole { px.data(), 0, (int) px.size() };
+            const auto there = makePolyNote (whole, a, orig, e.inStart (hop), e.inEnd (hop), 64.0f);
+            const auto absent = makePolyNote (whole, a, orig, e.inStart (hop), e.inEnd (hop), 66.0f); // F#4 is not in the chord
+            const auto silent = makePolyNote (whole, a, orig, 4.3 * sr, -1.0, 64.0f);
+            auto meanAmp = [] (const Note& n) { double s = 0.0; for (float v : n.polyAmp) s += v; return n.polyAmp.empty() ? 0.0 : s / (double) n.polyAmp.size(); };
+            const double eMean = meanAmp (e), tMean = meanAmp (there);
+            check (tMean > 0.5 * eMean && tMean < 2.0 * eMean, "added note's level matches the detected note's scale (ratio)", tMean / juce::jmax (1.0e-9, eMean));
+            // polyAmp is a square-root (loudness-like) scale: 0.45 is about 14 dB down in amplitude
+            check (meanAmp (absent) < 0.45 * tMean, "little level for a pitch that isn't playing (ratio)", meanAmp (absent) / juce::jmax (1.0e-9, tMean));
+            float silentPeak = 0.0f;
+            for (float v : silent.polyAmp) silentPeak = juce::jmax (silentPeak, v);
+            check (silentPeak < 0.06f && std::abs ((silent.endFrame - silent.startFrame) * (double) hop / sr - 0.5) < 0.02,
+                   "a note added in silence gets ~0 level and the default length", silentPeak);
+
+            // assignment through the engine: delete the E, add it back by hand, undo / redo, save and reload
+            auto del = orig;
+            del.erase (del.begin() + iE);
+            eng.pushUndo();
+            eng.setNotes (del);
+            check (eng.getNotes().size() == orig.size() - 1 && findAt (eng.getNotes(), 0.8, 64.0f) < 0 && eng.hasNoteEdits(),
+                   "a detected note can be removed", (double) eng.getNotes().size());
+            const int added = eng.addPolyNote (e.inStart (hop) + 10.0, -1.0, 64.0f);
+            const auto withAdded = eng.getNotes();
+            const bool addOk = added >= 0 && withAdded.size() == orig.size() && withAdded[(size_t) added].selected
+                               && withAdded[(size_t) added].isPoly() && curvesOk (withAdded[(size_t) added]) && sorted (withAdded);
+            const double addedLen = addOk ? (withAdded[(size_t) added].endFrame - withAdded[(size_t) added].startFrame) * (double) hop / sr : 0.0;
+            check (addOk && addedLen > 0.8 && addedLen < 2.5, "a missed note can be added: it lasts while its pitch rings (s)", addedLen);
+            eng.undo();
+            check (eng.getNotes().size() == orig.size() - 1, "adding a note is undoable", (double) eng.getNotes().size());
+            eng.undo();
+            check (eng.getNotes().size() == orig.size() && eng.getNotes()[(size_t) iE].polyMidi == e.polyMidi, "removing a note is undoable", (double) eng.getNotes().size());
+            eng.redo();
+            eng.redo();
+
+            // fix the detected pitch of the G (pretend it was an octave off): its curve moves, its edits are reset
+            auto ra = eng.getNotes();
+            const int iG = findAt (ra, 0.8, 67.0f);
+            if (iG >= 0)
+            {
+                ra[(size_t) iG].pitchOffset = 1.0f;
+                eng.setNotes (ra);
+                const Note before = ra[(size_t) iG];
+                eng.pushUndo();
+                reassignPolyPitch (ra[(size_t) iG], -12);
+                eng.setNotes (ra);
+                const Note g = eng.getNotes()[(size_t) iG];
+                bool shifted = g.polyMidi.size() == before.polyMidi.size();
+                for (size_t k = 0; shifted && k < g.polyMidi.size(); ++k)
+                    shifted = before.polyMidi[k] <= 0.0f ? g.polyMidi[k] == before.polyMidi[k] : std::abs (g.polyMidi[k] - (before.polyMidi[k] - 12.0f)) < 1.0e-4f;
+                check (shifted && std::abs (g.origCenter - (before.origCenter - 12.0f)) < 1.0e-4f && g.pitchOffset == 0.0f,
+                       "assignment moves the detected pitch, not the edit", g.origCenter);
+                eng.undo();
+                check (std::abs (eng.getNotes()[(size_t) iG].origCenter - before.origCenter) < 1.0e-4f && eng.getNotes()[(size_t) iG].pitchOffset == 1.0f,
+                       "pitch assignment is undoable", eng.getNotes()[(size_t) iG].origCenter);
+                eng.redo();
+            }
+            check (iG >= 0, "the G of the chord is found", iG);
+
+            // everything assigned is saved with the project
+            const auto saved = eng.getNotes();
+            Engine eng2;
+            eng2.loadState (eng.saveState());
+            const auto back = eng2.getNotes();
+            bool same = back.size() == saved.size();
+            for (size_t i = 0; same && i < back.size(); ++i)
+                same = back[i].startFrame == saved[i].startFrame && back[i].endFrame == saved[i].endFrame && back[i].polyMidi == saved[i].polyMidi
+                       && back[i].polyAmp == saved[i].polyAmp && std::abs (back[i].origCenter - saved[i].origCenter) < 1.0e-5f;
+            check (same && eng2.getAnalysis() != nullptr && eng2.getAnalysis()->poly, "added and re-assigned notes reload from the project", (double) back.size());
+            eng2.pushUndo();
+            eng2.setNotes ({});
+            Engine eng3;
+            eng3.loadState (eng2.saveState());
+            check (eng3.getNotes().empty() && eng3.getAnalysis() != nullptr && eng3.getAnalysis()->poly, "removing every note survives a reload (not re-detected)",
+                   (double) eng3.getNotes().size());
+        }
+    }
+
+    std::printf ("== polyphonic: detection sensitivity slider\n");
+    {
+        // A hand-made candidate list (confidences set here, not by the detector) on a real polyphonic analysis.
+        // Candidate i becomes visible once the sensitivity reaches about at[i].
+        std::vector<float> sx ((size_t) (3.0 * sr), 0.0f);
+        for (size_t i = 0; i < sx.size(); ++i)
+            for (double f : { 261.63, 329.63, 392.0 })
+                sx[i] += 0.2f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * f * (double) i / sr);
+        auto base = analyzePolyphonic (sx.data(), (int) sx.size(), sr);
+        const int hop = base.analysis.hop;
+        struct C { float m; int s, e; float at; };
+        const std::vector<C> spec { { 60, 10, 60, 0.0f }, { 64, 10, 60, 0.3f }, { 67, 10, 60, 0.6f }, { 72, 10, 60, 0.9f },
+                                    { 55, 80, 130, 0.45f }, { 55, 140, 190, 0.8f }, { 48, 80, 190, 0.7f } };
+        base.notes.clear();
+        for (auto& c : spec)
+        {
+            Note n;
+            n.startFrame = c.s;
+            n.endFrame = c.e;
+            n.origCenter = c.m;
+            n.polyMidi.assign ((size_t) (c.e - c.s), c.m);
+            n.polyAmp.assign ((size_t) (c.e - c.s), 0.3f);
+            n.polyConf = polyConfidenceThreshold (c.at);
+            n.outStart = n.inStart (hop);
+            n.outEnd = n.inEnd (hop);
+            base.notes.push_back (n);
+        }
+        std::sort (base.notes.begin(), base.notes.end(), [] (const Note& p, const Note& q)
+                   { return p.startFrame != q.startFrame ? p.startFrame < q.startFrame : p.origCenter < q.origCenter; });
+
+        Engine eng;
+        eng.setPolyphonic (true);
+        eng.loadTakeBlocking (std::vector<std::vector<float>> { sx }, sr, 0, base);
+        const auto cands = eng.getPolyCandidates();
+        bool idsOk = cands.size() == spec.size();
+        for (size_t i = 0; idsOk && i < cands.size(); ++i) idsOk = cands[i].polyId == (int) i;
+        check (idsOk && eng.getPolySensitivity() == kPolyDefaultSensitivity, "every candidate kept, numbered, default sensitivity", (double) cands.size());
+
+        auto idsShown = [&] (const std::vector<Note>& ns)
+        {
+            std::set<int> ids;
+            for (auto& n : ns) ids.insert (n.polyId);
+            return ids;
+        };
+        auto countAt = [&] (const std::vector<Note>& ns, float m, int s, int e)
+        {
+            int k = 0;
+            for (auto& n : ns) k += std::abs (n.origCenter - m) < 0.5f && n.startFrame < e && s < n.endFrame;
+            return k;
+        };
+
+        // shown iff confident enough, and every step up shows a superset
+        bool matches = true, monotonic = true;
+        std::set<int> shownBefore;
+        for (int k = 0; k <= 20; ++k)
+        {
+            const float sens = (float) k / 20.0f;
+            eng.setPolySensitivity (sens);
+            const auto ns = eng.getNotes();
+            const auto ids = idsShown (ns);
+            for (size_t i = 0; i < cands.size(); ++i)
+                matches = matches && (ids.count ((int) i) != 0) == (cands[i].polyConf >= polyConfidenceThreshold (sens));
+            matches = matches && ids.size() == ns.size();
+            monotonic = monotonic && std::includes (ids.begin(), ids.end(), shownBefore.begin(), shownBefore.end());
+            shownBefore = ids;
+        }
+        check (matches, "a candidate is shown exactly when its confidence reaches the threshold", 1.0);
+        check (monotonic, "higher sensitivity always shows a superset", 1.0);
+
+        // work on the notes at full sensitivity: edit, split, re-assign onto the octave ghost, add, delete
+        eng.setPolySensitivity (1.0f);
+        auto ns = eng.getNotes();
+        auto idx = [&] (const std::vector<Note>& v, int id)
+        {
+            for (size_t i = 0; i < v.size(); ++i) if (v[i].polyId == id) return (int) i;
+            return -1;
+        };
+        auto idOf = [&] (float m, int s)
+        {
+            for (auto& c : cands) if (c.origCenter == m && c.startFrame == s) return c.polyId;
+            return -1;
+        };
+        const int c60 = idOf (60, 10), c64 = idOf (64, 10), c67 = idOf (67, 10), c72 = idOf (72, 10), c55a = idOf (55, 80);
+        const bool allShown = ns.size() == cands.size();
+        check (allShown && c60 >= 0 && c64 >= 0 && c67 >= 0 && c72 >= 0 && c55a >= 0, "full sensitivity shows every candidate", (double) ns.size());
+        if (allShown)
+        {
+            eng.pushUndo();
+            ns[(size_t) idx (ns, c64)].gainDb = -3.0f;
+            reassignPolyPitch (ns[(size_t) idx (ns, c60)], 12); // a detected C4 that is really C5: now on the octave ghost
+            splitNote (ns, idx (ns, c67), 35, base.analysis);
+            ns.erase (ns.begin() + idx (ns, c55a));
+            Note add;
+            add.startFrame = 20;
+            add.endFrame = 50;
+            add.origCenter = 50.0f;
+            add.polyMidi.assign (30, 50.0f);
+            add.polyAmp.assign (30, 0.3f);
+            add.outStart = add.inStart (hop);
+            add.outEnd = add.inEnd (hop);
+            insertSorted (ns, add);
+            eng.setNotes (ns);
+            const auto worked = eng.getNotes();
+            check (eng.getDeletedCandidates() == std::set<int> { c55a }, "a deleted candidate is remembered", (double) eng.getDeletedCandidates().size());
+
+            bool keptAll = true, deletedGone = true, noDouble = true;
+            for (float sens : { 0.0f, 0.35f, 1.0f, 0.0f, 0.7f })
+            {
+                eng.setPolySensitivity (sens);
+                const auto v = eng.getNotes();
+                const int i64 = idx (v, c64);
+                keptAll = keptAll && countAt (v, 64, 10, 60) == 1 && i64 >= 0 && v[(size_t) i64].gainDb == -3.0f // edited
+                          && countAt (v, 67, 10, 60) == 2                                                    // split halves
+                          && countAt (v, 50, 20, 50) == 1;                                                   // added
+                deletedGone = deletedGone && idx (v, c55a) < 0;
+                noDouble = noDouble && countAt (v, 72, 10, 60) == 1 && idx (v, c72) < 0; // the re-assigned note, not the ghost
+            }
+            check (keptAll, "edited, split, re-assigned and added notes survive any sensitivity", 1.0);
+            check (deletedGone, "a deleted note stays deleted at every sensitivity", 1.0);
+            check (noDouble, "a candidate doubling a re-assigned note does not come back", 1.0);
+
+            // the project keeps the sensitivity, the candidates and what was deleted
+            eng.setPolySensitivity (0.35f);
+            const auto shown = eng.getNotes();
+            Engine eng2;
+            eng2.loadState (eng.saveState());
+            const auto back = eng2.getNotes(), backCands = eng2.getPolyCandidates();
+            bool same = back.size() == shown.size() && backCands.size() == cands.size();
+            for (size_t i = 0; same && i < back.size(); ++i)
+                same = back[i].polyId == shown[i].polyId && back[i].startFrame == shown[i].startFrame && back[i].origCenter == shown[i].origCenter
+                       && back[i].gainDb == shown[i].gainDb;
+            for (size_t i = 0; same && i < backCands.size(); ++i)
+                same = backCands[i].polyConf == cands[i].polyConf && backCands[i].polyMidi == cands[i].polyMidi && backCands[i].endFrame == cands[i].endFrame;
+            check (same && eng2.getPolySensitivity() == 0.35f && eng2.getDeletedCandidates() == eng.getDeletedCandidates(),
+                   "sensitivity, candidates and deleted notes reload from the project", (double) back.size());
+            eng.setPolySensitivity (1.0f);
+            eng2.setPolySensitivity (1.0f);
+            check (idsShown (eng2.getNotes()) == idsShown (eng.getNotes()) && eng2.getNotes().size() == eng.getNotes().size(),
+                   "a reloaded project shows the same notes at another sensitivity", (double) eng2.getNotes().size());
+
+            // a slider gesture is one undo step: undo brings back the sensitivity and the notes from before it
+            const auto beforeGesture = eng.getNotes();
+            eng.pushUndo();
+            for (float sens : { 0.8f, 0.5f, 0.2f, 0.1f })
+                eng.setPolySensitivity (sens);
+            const auto afterGesture = eng.getNotes();
+            eng.undo();
+            auto sameNotes = [] (const std::vector<Note>& p, const std::vector<Note>& q)
+            {
+                bool ok = p.size() == q.size();
+                for (size_t i = 0; ok && i < p.size(); ++i) ok = p[i].polyId == q[i].polyId && p[i].startFrame == q[i].startFrame && p[i].origCenter == q[i].origCenter;
+                return ok;
+            };
+            check (eng.getPolySensitivity() == 1.0f && sameNotes (eng.getNotes(), beforeGesture), "undo after a slider gesture restores sensitivity and notes", eng.getPolySensitivity());
+            eng.redo();
+            check (eng.getPolySensitivity() == 0.1f && sameNotes (eng.getNotes(), afterGesture), "redo brings the gesture back", eng.getPolySensitivity());
+            // undo of the edits themselves: the deleted note may come back again
+            eng.undo();
+            eng.undo();
+            eng.setPolySensitivity (1.0f);
+            check (eng.getDeletedCandidates().empty() && idx (eng.getNotes(), c55a) >= 0 && eng.getNotes().size() == cands.size(),
+                   "undoing a delete lets the note be shown again", (double) eng.getNotes().size());
+        }
+
+        // unedited: whatever the sensitivity, the take renders bit-identical
+        {
+            Engine e3;
+            e3.setPolyphonic (true);
+            e3.loadTakeBlocking (std::vector<std::vector<float>> { sx }, sr, 0, base);
+            e3.setPolySensitivity (1.0f);
+            e3.setPolySensitivity (0.2f);
+            e3.renderBlocking();
+            const auto out = e3.getRenderedCopy();
+            float worst = out.empty() || out[0].size() != sx.size() ? 1.0f : 0.0f;
+            for (size_t i = 0; worst == 0.0f && i < sx.size(); ++i) worst = juce::jmax (worst, std::abs (out[0][i] - sx[i]));
+            check (worst == 0.0f, "unedited take renders bit-identical after sensitivity changes", worst);
+        }
+
+        // older projects: no candidates saved (their notes become the candidates), "Dense chords" -> higher sensitivity
+        {
+            Engine e4;
+            e4.setPolyphonic (true);
+            e4.loadTakeBlocking (std::vector<std::vector<float>> { sx }, sr, 0, base);
+            e4.setPolySensitivity (1.0f);
+            auto old = e4.saveState();
+            old.removeChild (old.getChildWithName ("Candidates"), nullptr);
+            old.removeProperty ("sens", nullptr);
+            auto oldNotes = old.getChildWithName ("Notes");
+            for (auto c : oldNotes) { c.removeProperty ("id", nullptr); c.removeProperty ("pc", nullptr); }
+            old.setProperty ("algo", "polyDense", nullptr);
+            Engine e5;
+            e5.loadState (old);
+            const auto c5 = e5.getPolyCandidates();
+            bool asCandidates = c5.size() == (size_t) oldNotes.getNumChildren() && e5.getNotes().size() == c5.size();
+            for (size_t i = 0; asCandidates && i < c5.size(); ++i)
+                asCandidates = c5[i].polyConf == 1.0f && c5[i].polyId == (int) i && e5.getNotes()[i].polyId == (int) i;
+            check (e5.isPolyphonic() && e5.getPolySensitivity() == 0.75f, "an old Dense chords project loads as polyphonic, higher sensitivity", e5.getPolySensitivity());
+            check (asCandidates && e5.getDeletedCandidates().empty(), "an old project's notes become its candidates", (double) c5.size());
+            old.setProperty ("algo", "poly", nullptr);
+            Engine e6;
+            e6.loadState (old);
+            check (e6.getPolySensitivity() == kPolyDefaultSensitivity && e6.getNotes().size() == c5.size(), "an old polyphonic project keeps all its notes",
+                   (double) e6.getNotes().size());
+        }
+    }
+
 #if NOTEFORGE_UI_SNAPSHOT
     std::printf ("== UI snapshot\n");
     {
@@ -2565,6 +3501,140 @@ int main()
         }
         juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
         write ("ui_full_live_bypassed.png");
+
+        // reference tuning: the parameter, typed values and the knob's Hz / cents display
+        check (std::abs (NoteForgeProcessor::parseTuningText ("432 Hz") - refHzToCents (432.0f)) < 0.01f
+                   && std::abs (NoteForgeProcessor::parseTuningText ("A4 = 442") - refHzToCents (442.0f)) < 0.01f
+                   && std::abs (NoteForgeProcessor::parseTuningText ("-31.8 c") + 31.8f) < 0.01f
+                   && std::abs (NoteForgeProcessor::parseTuningText ("+8 cents") - 8.0f) < 0.01f
+                   && NoteForgeProcessor::parseTuningText ("1000 Hz") == maxRefCents,
+               "reference tuning accepts Hz or cents", NoteForgeProcessor::parseTuningText ("432 Hz"));
+        if (auto* bp = proc->params.getParameter ("liveBypass")) bp->setValueNotifyingHost (0.0f);
+        if (auto* tp = proc->params.getParameter ("tuning"))
+        {
+            check (proc->getTuningCents() == 0.0f && proc->currentScale().refCents == 0.0f, "reference tuning defaults to 440 Hz", proc->getTuningCents());
+            tp->setValueNotifyingHost (tp->convertTo0to1 (refHzToCents (432.0f)));
+            check (std::abs (proc->currentScale().refCents - refHzToCents (432.0f)) < 0.02f, "reference tuning reaches the tuner", proc->currentScale().refCents);
+            check (tp->getText (tp->getValue(), 64).contains ("432.00 Hz"), ("host shows the tuning: " + tp->getText (tp->getValue(), 64)).toRawUTF8(), 1.0);
+        }
+        for (int i = 120; i < 160; ++i)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+                buf.copyFrom (ch, 0, x.data() + (size_t) (i * 512 + (int) (0.85 * sr)) % (x.size() - 600), 512);
+            proc->processBlock (buf, midi);
+        }
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        write ("ui_full_live_432.png");
+        if (auto* prm = proc->params.getParameter ("mode")) prm->setValueNotifyingHost (0.0f);
+        proc->updateLatency();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        write ("ui_full_edit_432.png");
+        proc->uiState.setProperty ("tuningUnit", "cents", nullptr);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
+        write ("ui_full_edit_432_cents.png");
+        // saved with the project, like every other setting
+        {
+            juce::MemoryBlock mb;
+            proc->getStateInformation (mb);
+            auto reloaded = std::make_unique<NoteForgeProcessor>();
+            reloaded->setStateInformation (mb.getData(), (int) mb.getSize());
+            check (std::abs (reloaded->getTuningCents() - refHzToCents (432.0f)) < 0.02f
+                       && reloaded->uiState.getProperty ("tuningUnit").toString() == "cents",
+                   "reference tuning and its unit are saved with the project", reloaded->getTuningCents());
+        }
+
+        // polyphonic take: piano chords, the E of the first chord moved down to E flat
+        if (auto* tp = proc->params.getParameter ("tuning")) tp->setValueNotifyingHost (tp->convertTo0to1 (0.0f));
+        proc->uiState.setProperty ("tuningUnit", "hz", nullptr);
+        {
+            std::vector<float> chords ((size_t) (4.2 * sr), 0.0f);
+            PianoSynth pno;
+            pno.prepare (sr);
+            struct PN { double t, d; int m; };
+            const PN sc[] = { { 0.2, 1.5, 48 }, { 0.2, 1.5, 60 }, { 0.2, 1.5, 64 }, { 0.2, 1.5, 67 },
+                              { 2.0, 1.8, 53 }, { 2.0, 1.8, 65 }, { 2.0, 1.8, 69 }, { 2.0, 1.8, 72 } };
+            for (int i = 0; i < (int) chords.size(); i += 32)
+            {
+                const double t0 = (double) i / sr, t1 = (double) (i + 32) / sr;
+                for (auto& p : sc)
+                {
+                    if (p.t >= t0 && p.t < t1) pno.noteOn (p.m, 0.8f);
+                    if (p.t + p.d >= t0 && p.t + p.d < t1) pno.noteOff (p.m);
+                }
+                float* ch[] = { chords.data() + i };
+                pno.render (ch, 1, juce::jmin (32, (int) chords.size() - i));
+            }
+            // doubled-root voicings: a higher sensitivity finds the inner notes too
+            proc->engine.setPolyphonic (true);
+            proc->engine.setPolySensitivity (0.75f);
+            proc->engine.loadTakeBlocking (chords, sr, 0);
+            auto innerNotes = [&]
+            {
+                int inner = 0;
+                for (auto& n : proc->engine.getNotes())
+                    for (int m : { 60, 64, 67, 65, 69, 72 })
+                        if (std::abs (n.origCenter - (float) m) < 0.5f) { ++inner; break; }
+                return inner;
+            };
+            proc->engine.setPolySensitivity (kPolyDefaultSensitivity);
+            const int innerDefault = innerNotes();
+            proc->engine.setPolySensitivity (0.75f);
+            const int innerHigh = innerNotes();
+            check (innerHigh >= innerDefault, "higher sensitivity finds at least as many notes doubled over the bass", innerHigh);
+            check (innerHigh >= 4, "a higher sensitivity finds the notes doubled over the bass", innerHigh);
+            auto ns = proc->engine.getNotes();
+            const int hop = proc->engine.getAnalysis()->hop;
+            for (auto& n : ns)
+                if (std::abs (n.origCenter - 64.0f) < 0.5f && n.startFrame * hop < sr) { n.pitchOffset = -1.0f; n.selected = true; }
+            proc->engine.setNotes (ns);
+            proc->engine.renderBlocking();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (600);
+            write ("ui_full_edit_poly.png");
+
+            // note assignment mode: the Assign button next to the algorithm menu
+            juce::TextButton* assign = nullptr;
+            for (auto* c : ed->getChildren())
+                if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == "Assign") assign = b;
+            check (assign != nullptr && assign->isVisible() && assign->getRight() <= ed->getWidth(), "Assign button shown for a polyphonic take", assign != nullptr);
+            if (assign != nullptr)
+            {
+                assign->triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (400);
+                check (assign->getToggleState(), "Assign button turns note assignment on", assign->getToggleState());
+
+                // the sensitivity slider of note assignment mode: a drag is one undo step
+                std::function<juce::Slider* (juce::Component*)> findSens = [&] (juce::Component* c) -> juce::Slider*
+                {
+                    if (auto* sl = dynamic_cast<juce::Slider*> (c); sl != nullptr && sl->getTooltip().startsWith ("Detection sensitivity"))
+                        return sl;
+                    for (auto* k : c->getChildren())
+                        if (auto* f = findSens (k)) return f;
+                    return nullptr;
+                };
+                auto* sens = findSens (ed.get());
+                const bool sensShown = sens != nullptr && sens->isVisible() && sens->getParentComponent()->isVisible()
+                                       && ed->getLocalArea (sens, sens->getLocalBounds()).getBottom() <= ed->getHeight();
+                check (sensShown && std::abs (sens->getValue() - 75.0) < 0.5, "sensitivity slider shown in note assignment, at the take's value",
+                       sens != nullptr ? sens->getValue() : -1.0);
+                if (sens != nullptr)
+                {
+                    const auto before = proc->engine.getNotes().size();
+                    sens->onDragStart();
+                    sens->setValue (90.0, juce::sendNotificationSync);
+                    sens->setValue (100.0, juce::sendNotificationSync);
+                    sens->onDragEnd();
+                    check (proc->engine.getPolySensitivity() == 1.0f && proc->engine.getNotes().size() >= before, "dragging the slider shows more notes",
+                           (double) proc->engine.getNotes().size());
+                    proc->engine.undo();
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+                    check (proc->engine.getPolySensitivity() == 0.75f && std::abs (sens->getValue() - 75.0) < 0.5 && proc->engine.getNotes().size() == before,
+                           "one undo takes back the whole slider drag", sens->getValue());
+                }
+                write ("ui_full_edit_poly_assign.png");
+                assign->triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+            }
+        }
         ed.reset();
     }
 #endif

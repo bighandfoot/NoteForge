@@ -53,6 +53,9 @@ public:
 
     juce::String displayName, helpText;
     std::function<void (ParamSlider*, bool)> onHoverChanged; // (slider, entered)
+    // Optional extra right-click menu items (use ids >= 100) and what to do when one is chosen.
+    std::function<void (juce::PopupMenu&)> addMenuItems;
+    std::function<void (int)> onMenuItem;
 
     void setDefaultValue (double v)
     {
@@ -80,6 +83,8 @@ public:
         m.addSeparator();
         m.addItem (3, "Copy value");
         m.addItem (4, "Paste value", juce::SystemClipboard::getTextFromClipboard().trim().containsAnyOf ("0123456789"));
+        if (addMenuItems)
+            addMenuItems (m);
         juce::Component::SafePointer<ParamSlider> safe (this);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int r)
         {
@@ -88,6 +93,7 @@ public:
             if (r == 2) safe->askForValue();
             if (r == 3) juce::SystemClipboard::copyTextToClipboard (safe->getTextFromValue (safe->getValue()));
             if (r == 4) safe->setValue (safe->getValueFromText (juce::SystemClipboard::getTextFromClipboard()), juce::sendNotificationSync);
+            if (r >= 100 && safe->onMenuItem) safe->onMenuItem (r);
         });
     }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(NoteForge VERSION 1.0.0 LANGUAGES C CXX)
+project(NoteForge VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,6 +35,10 @@ set(NF_DSP_SOURCES
     Source/dsp/LiveTuner.cpp
     Source/dsp/Spectrogram.cpp
     Source/dsp/PianoSynth.cpp
+    Source/dsp/Poly.cpp
+    Source/dsp/PolyAssign.cpp
+    Source/dsp/BasicPitch.cpp
+    Source/dsp/BasicPitchWeights.cpp
     Source/dsp/Align.cpp
     Source/model/Scale.cpp
     Source/model/NoteModel.cpp)
@@ -63,6 +67,7 @@ target_sources(NoteForge PRIVATE
     Source/ui/Inspector.cpp
     Source/ui/NotePicker.cpp
     Source/ui/FlBridge.cpp
+    Source/ui/Tutorial.cpp
     Source/ui/LiveView.cpp)
 
 target_include_directories(NoteForge PRIVATE Source)
@@ -92,6 +97,7 @@ if(NOT NF_TESTS_ONLY)
         Source/ui/Inspector.cpp
         Source/ui/NotePicker.cpp
         Source/ui/FlBridge.cpp
+    Source/ui/Tutorial.cpp
         Source/ui/LiveView.cpp)
     target_link_libraries(NoteForgeTests PRIVATE juce::juce_audio_utils juce::juce_audio_processors)
     target_compile_definitions(NoteForgeTests PRIVATE NOTEFORGE_UI_SNAPSHOT=1 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_PLUGINHOST_VST3=1 JucePlugin_Name="NoteForge")
